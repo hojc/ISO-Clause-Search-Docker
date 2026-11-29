@@ -1,6 +1,6 @@
 # ISO Clause Search Docker
 
-提醒：標準程序書禁止上傳雲端AI！ISO Standard DO NOT UPLOAD the AI！
+提醒：標準程序書禁止上傳雲端AI！ISO Standard DO NOT UPLOAD the Cloud AI！
 
 在本機用 Ollama 的 llama3.1 與 bge-m3，檢索 ISMS 程序書條文（反向檢索）與判定稽核情境是否合規（正向查核）的網頁服務，打包成 Docker 映像。程序書與索引都留在本機 volume，不會上傳。
 
