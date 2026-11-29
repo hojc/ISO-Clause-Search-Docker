@@ -60,3 +60,4 @@ docker buildx build --platform linux/amd64 -t isms-search:latest --load .
 # 匯出成檔案給別台電腦
 docker save isms-search:latest | gzip > isms-search_image.tar.gz
 ```
+<img width="1467" height="706" alt="image" src="https://github.com/user-attachments/assets/072eedda-b146-421a-bc29-3c818d89a5f7" />
