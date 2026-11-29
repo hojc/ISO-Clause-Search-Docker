@@ -1,0 +1,9 @@
+data/
+*.tar
+*.tar.gz
+__pycache__/
+*.pyc
+audit_vector_db/
+ISO27001/
+query_history.json
+.DS_Store

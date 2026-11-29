@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!audit_core.py
+!audit_web.py
+!web/
+!web/index.html

@@ -1,0 +1,14 @@
+services:
+  isms-search:
+    build: .
+    image: isms-search:latest
+    container_name: isms-search
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"        # 只開放給本機,不要改成 0.0.0.0
+    environment:
+      OLLAMA_HOST_URL: "http://host.docker.internal:11434"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data                  # 程序書 (ISO27001/) 與向量索引 (audit_vector_db/)

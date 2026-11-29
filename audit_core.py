@@ -1,0 +1,860 @@
+# -*- coding: utf-8 -*-
+"""
+ISO 27001 規範檢索與主導稽核系統 (v11:條款結構化檢索)
+
+相對 auditgui-10 的主要改動:
+  A. 程序書前處理:移除 PDF 轉 md 殘留的頁首/頁尾、封面與修訂表、補回被硬斷行切開的句子
+  B. 依條號建立階層 (4 > 4.7 > 4.7.3 > 4.7.3.1):每個區塊帶「章節路徑」與條號,
+     子項很短的清單 (如 4.7.3.1~4.7.3.6) 另建「整節」區塊,不再只剩孤立的一句話
+  C. 檢索改為 向量(原問句+假設條文) + BM25 關鍵字 → RRF 融合;問句含條號 (如 4.7.1) 時直接定位
+  D. (選用) QUERY_REWRITE=1 時由 llama 先把提問改寫成 關鍵詞 + 假設條文;預設關閉,因實測 3B/8B 改寫會帶入雜訊
+  E. 結果顯示條款編號與章節路徑;LLM 判不出時列出最接近的候選條文,而不是只回「查無」
+
+(以下為 auditgui-10 相對 auditgui-9b 的改動)
+相對 auditgui-9b 的主要改動:
+  1. LLM 只負責「挑編號 + 寫理由」,條文原文由程式從索引直接帶出 -> 不再被小模型漏抄/改寫
+  2. 檢索改為「向量 + 關鍵字」雙路候選,向量漏掉的條文也找得回來
+  3. 修正降權判斷 (原本檢查的是檔名標頭,不是條文開頭)
+  4. 修正「匯入同一路徑檔案會先刪檔再讀檔」的錯誤
+  5. 所有 Tkinter 操作回到主執行緒;LLM 回應即時串流顯示
+  6. 超長條文自動切段,並依字數預算組 prompt,避免超出 num_ctx 被靜默截斷
+  7. 模型清單自動從 Ollama 讀取;路徑固定在程式所在資料夾;跨平台字型
+"""
+import os
+import re
+import sys
+import math
+import json
+import time
+import shutil
+import threading
+
+import requests
+import chromadb
+from chromadb.utils import embedding_functions
+
+# ==========================================
+# 設定 (可用環境變數覆寫)
+# ==========================================
+OLLAMA_BASE = os.environ.get("OLLAMA_HOST_URL", "http://localhost:11434")
+OLLAMA_API_URL = OLLAMA_BASE + "/api/generate"
+OLLAMA_TAGS_URL = OLLAMA_BASE + "/api/tags"
+DEFAULT_MODELS = ["muse-glimmer", "llama3.1", "llama3.2"]  # 讀不到 Ollama 時的備援清單
+LLM_TEMPERATURE = 0.0
+LLM_NUM_CTX = 8192
+
+BASE_DIR = os.environ.get("AUDIT_BASE_DIR") or os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "audit_vector_db")
+DOCS_DIR = os.path.join(BASE_DIR, "ISO27001")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "bge-m3")
+OLLAMA_EMBED_URL = OLLAMA_BASE + "/api/embed"
+# 集合名稱含嵌入模型名,換模型時不會與舊索引的向量維度衝突 (需重建索引)
+COLLECTION_NAME = "isms_v11_" + re.sub(r'\W+', '_', EMBED_MODEL)
+USE_QUERY_REWRITE = os.environ.get("QUERY_REWRITE", "0") == "1"   # 以 LLM 改寫查詢,預設關閉:實測在單份程序書上反而降低排序 (見 eval_retrieval.py)
+SECTION_MAX_CHARS = 1200       # 「整節」區塊的字數上限
+RRF_K = 60
+
+RETRIEVE_TOP_K_REVERSE = 8
+RETRIEVE_TOP_K_FORWARD = 4
+# 最近條文的向量距離 (bge-m3, cosine) 超過此值 → 判定程序書未涵蓋該主題。
+# 0.89 是依 ISMS-1-001 實測 (範圍內 ≤0.87、範圍外 ≥0.90) 的起點,換文件集後請用 probe_floor.py 重新校準。
+MAX_VECTOR_DISTANCE = float(os.environ.get("MAX_VECTOR_DISTANCE", "0.89"))
+MAX_VECTOR_DISTANCE_FORWARD = float(os.environ.get("MAX_VECTOR_DISTANCE_FORWARD", "1.03"))   # 情境句較長,距離天生偏大,門檻另訂
+SUPPLEMENT_TOP = 2             # 反向檢索:除了 LLM 選的,另外補上檢索排序最前的 N 條
+MAX_CHUNK_CHARS = 800          # 單一條文上限,超過就依句號/換行再切
+CONTEXT_CHAR_BUDGET = 5500     # 送給 LLM 的參考條文總字數預算
+
+DOC_CODE_RE = re.compile(r'ISMS-\d+-\d+', re.IGNORECASE)
+THINK_RE = re.compile(r'<think>.*?(?:</think>|$)', re.DOTALL | re.IGNORECASE)
+FREQ_RE = re.compile(r'多久|頻率|幾次|週期|演練|frequency|interval|每年|每月|每季|每半年|每[一二兩三四五六七八九十\d]+(?:年|個月|月|週|日|季)', re.IGNORECASE)
+FREQ_DOC_WORDS = ["每年", "半年", "至少", "定期", "時效", "週期", "頻率", "審查", "檢視"]
+LOW_VALUE_HEADS = ["適用範圍", "目的", "名詞定義", "Scope", "Purpose", "Definition"]
+BIGRAM_STOP = set("的是否為何之與及或和嗎呢了在有請列出所有關於相關規定條文")
+CLAUSE_MARK = "【條文全文】"
+
+SYNONYM_MAP = {
+    "入侵": ["入侵防護", "入侵偵測", "IPS", "IDS", "攻擊", "惡意程式", "防禦", "阻擋", "DDoS"],
+    "存取": ["防火牆", "端點防護", "黑名單", "白名單", "權限", "限制", "帳號", "認證", "通行碼", "VPN", "MFA", "Access Control"],
+    "弱點": ["漏洞", "修補", "更新", "掃描", "CVE", "零時差", "滲透測試", "PT", "VA", "Vulnerability Assessment", "Patch"],
+    "日誌": ["紀錄", "軌跡", "稽核", "Log", "監控", "告警", "事件", "SIEM", "Audit trail"],
+    "資產": ["清冊", "盤點", "分類", "分級", "機密性", "擁有者", "保管者", "報廢", "銷毀", "Asset", "Inventory"],
+    "備份": ["備援", "復原", "還原", "RTO", "RPO", "災難", "異地", "演練", "Backup", "Restore"],
+    "網路": ["通訊", "路由", "防火牆", "網段", "DMZ", "無線", "Wi-Fi", "遠端", "通訊安全", "Network Security"],
+    "密碼": ["通行碼", "鑑別資訊", "驗證資訊", "登入密碼", "長度", "複雜度", "定期變更", "Password", "Authentication", "強度"],
+    "強度": ["複雜度", "長度", "特殊符號", "大小寫", "字元", "密碼設定", "通行碼"],
+    "機房": ["實體", "門禁", "訪客", "環境", "電力", "溫濕度", "監視", "空調", "UPS", "Physical security"],
+    "雲端": ["雲端服務", "公有雲", "雲端供應商", "SaaS", "PaaS", "IaaS", "Cloud Security"],
+    "組態": ["組態管理", "軟硬體組態", "基準模板", "組態設定", "系統組態", "Configuration", "Baseline"],
+    "審查": ["檢視", "清查", "定期檢視", "定期審查", "覆核", "Review", "Audit", "Inspect"],
+    "營運持續": ["BCP", "營運中斷", "災難復原", "演練", "備援", "復原", "中斷", "Business Continuity", "Disaster Recovery"],
+    "演練": ["測試", "模擬", "演習", "Drill", "Simulation", "Test"],
+    "多久": ["頻率", "週期", "每年", "半年", "次數", "時間", "定期", "時效", "Frequency", "Interval", "How often"],
+    "頻率": ["週期", "每年", "至少一次", "半年", "定期", "時間間隔", "Frequency", "Interval"],
+}
+
+
+# ---------- v11:程序書前處理與條款階層 ----------
+NOISE_LINE_RE = re.compile(r'^(?:文件名稱.*|版次文件編號.*|頁次\s*\d+\s*/\s*\d+|文件版本控制表|目錄)$')
+NUM_RE = re.compile(r'^(\d+(?:\.\d+)*)\.?\s*(?=[\u4e00-\u9fffA-Za-z（(「])')
+CLAUSE_REF_RE = re.compile(r'(?<![\d.\-])(\d+(?:\.\d+){1,5})(?![\d]|\.\d)')
+END_PUNCT = tuple("。；：:;！？!?）)」")
+CJK_RUN_RE = re.compile(r'[\u4e00-\u9fff]+')
+ASCII_TOK_RE = re.compile(r'[A-Za-z][A-Za-z0-9\-/]+|\d+(?:\.\d+)+')
+
+
+def preprocess_md(text):
+    """清掉 PDF 轉 md 的殘留:YAML 標頭、頁首頁尾、封面與修訂表、硬斷行。"""
+    text = re.sub(r'^---\n.*?\n---\n', '', text.lstrip('\ufeff'), count=1, flags=re.DOTALL)
+    text = re.sub(r'\[source:\s*\d+\]\s*', '', text)
+    text = re.sub(r'^#+\s+.*$', '', text, flags=re.MULTILINE)
+    lines = [ln.strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln and not NOISE_LINE_RE.match(ln)]
+    text = "\n".join(lines)
+    # 「5.1. ISMS-1-002 ...5.2. ISMS-2-002」被擠在同一行 → 拆開
+    text = re.sub(r'(?<=\S)(?=\d+\.\d+\.\s*ISMS-)', '\n', text)
+    lines = text.split("\n")
+    # 去掉封面/修訂表:從第一個「1. 目的」開始 (找不到就整份保留)
+    for i, ln in enumerate(lines):
+        if re.match(r'^1\.\s*[\u4e00-\u9fff]{2,}', ln):
+            lines = lines[i:]
+            break
+    out = []
+    for ln in lines:
+        prev = out[-1] if out else ""
+        prev_is_heading = bool(NUM_RE.match(prev)) and len(prev) <= 24 and not prev.endswith(END_PUNCT)
+        if (out and not NUM_RE.match(ln) and not prev.endswith(END_PUNCT)
+                and not prev_is_heading and not ln.startswith(("•", "-", "（", "("))):
+            out[-1] = prev + ln          # 硬斷行:接回上一行
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+
+def clause_title(text, limit=30):
+    body = NUM_RE.sub('', text, count=1).strip()
+    body = re.split(r'[：:。；\n]', body, maxsplit=1)[0]
+    return body[:limit]
+
+
+def parse_clauses(text):
+    """依條號把前處理後的文字拆成階層節點;編號太少 (非結構化文件) 回傳 None。"""
+    nodes, cur = [], None
+    for ln in text.split("\n"):
+        m = NUM_RE.match(ln)
+        if m:
+            cur = {"no": m.group(1), "text": ln, "children": []}
+            nodes.append(cur)
+        elif cur is not None:
+            cur["text"] += "\n" + ln
+    if len(nodes) < 3:
+        return None
+    by_no = {n["no"]: n for n in nodes}
+    for n in nodes:
+        parts = n["no"].split(".")
+        n["parent"] = None
+        while len(parts) > 1:
+            parts.pop()
+            p = by_no.get(".".join(parts))
+            if p:
+                n["parent"] = p
+                p["children"].append(n)
+                break
+    return nodes
+
+
+def node_path(n):
+    chain, p = [], n["parent"]
+    while p:
+        chain.append(f"{p['no']} {clause_title(p['text'])}")
+        p = p["parent"]
+    return " > ".join(reversed(chain))
+
+
+def subtree_text(n):
+    return "\n".join([n["text"]] + [subtree_text(c) for c in n["children"]])
+
+
+def tokenize(text):
+    """BM25 用斷詞:中文 bigram + 英文詞 + 條號。免外部斷詞套件。"""
+    toks = [t.lower() for t in ASCII_TOK_RE.findall(text)]
+    for run in CJK_RUN_RE.findall(text):
+        for i in range(len(run) - 1):
+            g = run[i:i + 2]
+            if g[0] in BIGRAM_STOP or g[1] in BIGRAM_STOP:
+                continue
+            toks.append(g)
+    return toks
+
+
+class BM25:
+    def __init__(self, docs_tokens, k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.tf = [{} for _ in docs_tokens]
+        self.dl = [len(t) for t in docs_tokens]
+        self.avg = (sum(self.dl) / len(self.dl)) if self.dl else 1.0
+        df = {}
+        for i, toks in enumerate(docs_tokens):
+            for t in toks:
+                self.tf[i][t] = self.tf[i].get(t, 0) + 1
+            for t in self.tf[i]:
+                df[t] = df.get(t, 0) + 1
+        n = len(docs_tokens)
+        self.idf = {t: math.log(1 + (n - d + 0.5) / (d + 0.5)) for t, d in df.items()}
+
+    def scores(self, query_tokens):
+        res = [0.0] * len(self.tf)
+        for t in set(query_tokens):
+            idf = self.idf.get(t)
+            if not idf:
+                continue
+            for i, tf in enumerate(self.tf):
+                f = tf.get(t)
+                if f:
+                    res[i] += idf * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * self.dl[i] / self.avg))
+        return res
+
+
+def strip_think(text):
+    return THINK_RE.sub('', text).strip()
+
+
+def split_doc(doc):
+    """把索引內的 '【文件名稱】...【條文全文】...' 拆成 (顯示名稱, 條文)。"""
+    if CLAUSE_MARK in doc:
+        head, clause = doc.split(CLAUSE_MARK, 1)
+        name = head.replace("【文件名稱】", "").strip().split("\n")[0].strip()   # 條款/路徑行不算文件名
+        return name, clause.strip()
+    return "", doc.strip()
+
+
+def read_text_file(path):
+    """依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
+    for enc in ("utf-8-sig", "cp950"):
+        try:
+            with open(path, 'r', encoding=enc) as f:
+                return f.read()
+        except UnicodeDecodeError:
+            continue
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        return f.read()
+
+
+def split_long(chunk, limit=MAX_CHUNK_CHARS):
+    """超長條文依換行/句號切成多段,每段不超過 limit。"""
+    if len(chunk) <= limit:
+        return [chunk]
+    pieces, cur = [], ""
+    for seg in re.split(r'(?<=[。；;\n])', chunk):
+        if cur and len(cur) + len(seg) > limit:
+            pieces.append(cur.strip())
+            cur = ""
+        cur += seg
+    if cur.strip():
+        pieces.append(cur.strip())
+    # 補上條號開頭,讓後續段落仍可辨識所屬條文
+    head = re.match(r'\d+\.(?:\d+\.)*', chunk)
+    if head and len(pieces) > 1:
+        pieces = [pieces[0]] + [f"{head.group(0)}(續) {p}" for p in pieces[1:]]
+    return pieces
+
+
+def query_bigrams(text):
+    s = re.sub(r'[\s\W_]+', '', text)
+    grams = []
+    for i in range(len(s) - 1):
+        g = s[i:i + 2]
+        if g[0] in BIGRAM_STOP or g[1] in BIGRAM_STOP:
+            continue
+        grams.append(g)
+    return list(dict.fromkeys(grams))
+
+
+def expand_query(text):
+    words = [text]
+    low = text.lower()
+    for key, syns in SYNONYM_MAP.items():
+        if key.lower() in low:
+            words.append(key)
+            words.extend(syns)
+    return " ".join(dict.fromkeys(words))
+
+
+class OllamaEmbedding(embedding_functions.EmbeddingFunction):
+    """以 Ollama 的 bge-m3 產生多語嵌入 (中文語意遠優於 Chroma 預設的英文 MiniLM)。"""
+    BATCH = 16
+
+    def __init__(self, model=EMBED_MODEL, url=OLLAMA_EMBED_URL):
+        self.model, self.url = model, url
+        self.http = requests.Session()
+
+    def __call__(self, input):
+        texts = [input] if isinstance(input, str) else list(input)
+        out = []
+        for i in range(0, len(texts), self.BATCH):
+            try:
+                r = self.http.post(self.url, json={"model": self.model, "input": texts[i:i + self.BATCH],
+                                                   "keep_alive": "1h"}, timeout=(5, 120))
+                r.raise_for_status()
+                out.extend(r.json()["embeddings"])
+            except requests.exceptions.ConnectionError:
+                raise RuntimeError("無法連線 Ollama,請確認 Ollama 已啟動。")
+            except Exception as e:
+                raise RuntimeError(f"嵌入模型 {self.model} 失敗:{e}（請確認已執行 ollama pull {self.model}）")
+        return out
+
+    @staticmethod
+    def name():
+        return "ollama_bge_m3_embed"
+
+    def get_config(self):
+        return {"model": self.model, "url": self.url}
+
+    @staticmethod
+    def build_from_config(config):
+        return OllamaEmbedding(config.get("model", EMBED_MODEL), config.get("url", OLLAMA_EMBED_URL))
+
+
+# ==========================================
+# 核心檢索與 LLM
+# ==========================================
+class AuditComplianceSystem:
+    def __init__(self):
+        self.chroma_client = chromadb.PersistentClient(path=DB_PATH)
+        self.embedding_fn = OllamaEmbedding()
+        self.collection = self.chroma_client.get_or_create_collection(
+            name=COLLECTION_NAME, embedding_function=self.embedding_fn)
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        self.cancel_event = threading.Event()
+        self.http = requests.Session()
+        self._corpus = None        # 關鍵字檢索用的記憶體快取
+        self._bm25 = None
+        self.last_best_distance = 0.0
+        self.stage = lambda s: None          # GUI 掛上後,顯示目前進行到哪一步
+        self._lock = threading.Lock()
+
+    # ---------- 索引管理 ----------
+    def is_db_ready(self):
+        try:
+            return self.collection.count() > 0
+        except Exception:
+            return False
+
+    def _invalidate(self):
+        self._corpus = None
+        self._bm25 = None
+
+    def _load_corpus(self):
+        if self._corpus is None:
+            data = self.collection.get(include=["documents", "metadatas"])
+            self._corpus = [
+                {"id": i, "doc": d, "meta": m or {}}
+                for i, d, m in zip(data["ids"], data["documents"], data["metadatas"])
+            ]
+            self._bm25 = BM25([tokenize((r["meta"].get("path", "") + " " + split_doc(r["doc"])[1]))
+                               for r in self._corpus])
+        return self._corpus
+
+    def list_docs(self):
+        if not os.path.isdir(DOCS_DIR):
+            return []
+        return sorted(f for f in os.listdir(DOCS_DIR) if f.lower().endswith(('.txt', '.md')))
+
+    def _chunk_and_format(self, text, filename):
+        """優先用條款階層切塊;文件沒有條號結構時退回 v10 的切法。"""
+        nodes = parse_clauses(preprocess_md(text))
+        if not nodes:
+            return self._chunk_legacy(text, filename)
+        stem = re.sub(r'\.(txt|md)$', '', filename, flags=re.IGNORECASE)
+        code_m = DOC_CODE_RE.search(filename)
+        if code_m:
+            doc_code = code_m.group(0).upper()
+            clean = re.sub(r'^\[?(ISMS-\d+-\d+)\]?[\s_]*(?:\1[\s_]*)?', '', stem, flags=re.IGNORECASE)
+            display_name = f"{doc_code} {clean.strip()}".strip()
+        else:
+            doc_code, display_name = "UNKNOWN", stem.strip()
+        doc_category = doc_code[:6] if "ISMS" in doc_code else "UNKNOWN"
+
+        def add(out, n, body, kind):
+            path = node_path(n)
+            for piece in split_long(body):
+                head = f"【文件名稱】\n{display_name}\n【條款】{n['no']}\n【章節路徑】{path or '(頂層)'}\n{CLAUSE_MARK}\n"
+                out.append({"text": head + piece, "doc_code": doc_code, "doc_category": doc_category,
+                            "clause_no": n["no"], "path": path, "kind": kind})
+
+        out = []
+        for n in nodes:
+            body = n["text"].strip()
+            has_body = len(NUM_RE.sub('', body, count=1).strip()) >= 8
+            if has_body or not n["children"]:
+                add(out, n, body, "leaf")
+            if len(n["children"]) >= 2:
+                full = subtree_text(n)
+                if len(full) <= SECTION_MAX_CHARS:
+                    add(out, n, full, "section")
+        return out
+
+    def _chunk_legacy(self, text, filename):
+        stem = re.sub(r'\.(txt|md)$', '', filename, flags=re.IGNORECASE)
+        code_m = DOC_CODE_RE.search(filename)
+        if code_m:
+            doc_code = code_m.group(0).upper()
+            clean = re.sub(r'^\[?(ISMS-\d+-\d+)\]?[\s_]*(?:\1[\s_]*)?', '', stem, flags=re.IGNORECASE)
+            display_name = f"{doc_code} {clean.strip()}".strip()
+        else:
+            doc_code = "UNKNOWN"
+            display_name = stem.strip()
+        doc_category = doc_code[:6] if "ISMS" in doc_code else "UNKNOWN"
+
+        text = re.sub(r'\[source:\s*\d+\]\s*', '', text)
+        text = re.sub(r'^#+\s+.*$', '', text, flags=re.MULTILINE)
+        splitter = re.compile(r'\n(?=\d+\.(?:\d+\.)*\s*[\u4e00-\u9fa5A-Za-z])')
+        raw_chunks = splitter.split("\n" + text.strip())
+
+        merged = []
+        for chunk in raw_chunks:
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            prev_low = bool(merged) and any(p in merged[-1][:20] for p in LOW_VALUE_HEADS)
+            if merged and len(merged[-1]) < 30 and not prev_low:   # 過短的標題併入下一條 (目的/範圍除外,避免吞掉下一條)
+                merged[-1] += "\n" + chunk
+            else:
+                merged.append(chunk)
+
+        out = []
+        for chunk in merged:
+            for piece in split_long(chunk):
+                out.append({
+                    "text": f"【文件名稱】\n{display_name}\n{CLAUSE_MARK}\n{piece}",
+                    "doc_code": doc_code,
+                    "doc_category": doc_category,
+                    "clause_no": "", "path": "", "kind": "leaf",
+                })
+        return out
+
+    def _index_file(self, filename, content):
+        chunks = self._chunk_and_format(content, filename)
+        if not chunks:
+            return 0
+        self.collection.upsert(
+            documents=[c["text"] for c in chunks],
+            metadatas=[{"doc_code": c["doc_code"], "doc_category": c["doc_category"],
+                        "source_file": filename, "clause_no": c["clause_no"],
+                        "path": c["path"], "kind": c["kind"]} for c in chunks],
+            ids=[f"{filename}_chunk_{i}" for i in range(len(chunks))],
+        )
+        return len(chunks)
+
+    def init_all_documents(self):
+        files = self.list_docs()
+        if not files:
+            return f"錯誤:{DOCS_DIR} 目錄內沒有 .txt / .md 程序書。"
+        with self._lock:
+            try:
+                self.chroma_client.delete_collection(name=COLLECTION_NAME)
+            except Exception:
+                pass
+            self.collection = self.chroma_client.create_collection(
+                name=COLLECTION_NAME, embedding_function=self.embedding_fn)
+            self._invalidate()
+            total, failed = 0, []
+            for f in files:
+                try:
+                    total += self._index_file(f, read_text_file(os.path.join(DOCS_DIR, f)))
+                except Exception as e:
+                    failed.append(f"{f} ({e})")
+            self._invalidate()
+        msg = f"✅ 初始化完畢!共匯入 {len(files) - len(failed)} 份程序書、{total} 個條文區塊。"
+        if failed:
+            msg += "\n⚠️ 失敗:" + "；".join(failed)
+        return msg
+
+    def add_or_update_document(self, file_path):
+        if not os.path.exists(file_path):
+            return "錯誤:找不到檔案。"
+        filename = os.path.basename(file_path)
+        dest = os.path.join(DOCS_DIR, filename)
+        with self._lock:
+            content = read_text_file(file_path)           # 先讀,再動檔案 (修正同路徑會被先刪的問題)
+            if os.path.abspath(file_path) != os.path.abspath(dest):
+                shutil.copy2(file_path, dest)
+            self.collection.delete(where={"source_file": filename})
+            n = self._index_file(filename, content)
+            self._invalidate()
+        if n:
+            return f"✅ 成功匯入並建立索引:{filename} ({n} 個區塊)"
+        return f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}"
+
+    def delete_document(self, filename):
+        try:
+            with self._lock:
+                self.collection.delete(where={"source_file": filename})
+                path = os.path.join(DOCS_DIR, filename)
+                if os.path.exists(path):
+                    os.remove(path)
+                self._invalidate()
+            return f"🗑️ 已成功刪除檔案及其索引:{filename}"
+        except Exception as e:
+            return f"刪除失敗:{e}"
+
+    # ---------- Ollama ----------
+    def list_models(self):
+        try:
+            r = self.http.get(OLLAMA_TAGS_URL, timeout=3)
+            if r.status_code == 200:
+                names = [m["name"] for m in r.json().get("models", [])
+                         if not re.search(r'embed|bge|minilm', m["name"], re.IGNORECASE)]   # 排除嵌入模型
+                if names:
+                    return names
+        except Exception:
+            pass
+        return list(DEFAULT_MODELS)
+
+    def _call_llm_stream(self, prompt, model_name, system_prompt=None, callback=None, max_tokens=450, fmt=None):
+        payload = {
+            "model": model_name, "prompt": prompt, "stream": True, "keep_alive": "1h",
+            "options": {"temperature": LLM_TEMPERATURE, "num_ctx": LLM_NUM_CTX, "num_predict": max_tokens},
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+        if fmt:
+            payload["format"] = fmt          # 結構化輸出 (JSON schema):小模型也不會亂格式
+        full = ""
+        try:
+            # (連線逾時, 單次讀取逾時):模型首次載入可能較久,讀取給 180 秒
+            with self.http.post(OLLAMA_API_URL, json=payload, stream=True, timeout=(5, 180)) as resp:
+                if resp.status_code != 200:
+                    return f"[API 錯誤] HTTP {resp.status_code}:{resp.text[:200]}（請確認模型 {model_name} 已 pull）"
+                for line in resp.iter_lines():
+                    if self.cancel_event.is_set():
+                        return full + "\n\n⚠️ [使用者已中斷分析]"
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    full += obj.get("response", "")
+                    if callback:
+                        callback(full)
+                    if obj.get("done"):
+                        break
+        except requests.exceptions.ConnectionError:
+            return "[連線錯誤] 無法連線 Ollama,請確認 Ollama 已啟動。"
+        except requests.exceptions.Timeout:
+            return "[連線錯誤] 等待模型回應逾時。"
+        except Exception as e:
+            return f"[連線錯誤] {e}"
+        return full
+
+    def generate_dynamic_examples(self, mode, model_name):
+        if mode == "search":
+            prompt = ("你是一位企業資安合規與 ISO 27001 專家。請隨機產生 4 個「查詢資安規範」的提問短句（15字以內）。"
+                      "例如：密碼強度的規定為何、營運持續演練的條文。請直接輸出 4 行文字，每行 1 個例句，絕對不要輸出數字編號、符號或任何開場白。")
+            fallback = ["營運持續演練作業的條文", "請列出所有關於密碼強度的規定", "存取控制與防火牆的相關規定"]
+        else:
+            prompt = ("你是一位企業 IT 稽核專家。請隨機產生 4 個「資安查核情境」的描述短句（25字以內），用來判定是否違規。"
+                      "例如：工程師將正式環境的資料庫備份倒回測試環境、弱點掃描三年做一次是否合規。請直接輸出 4 行文字，每行 1 個例句，絕對不要輸出數字編號、符號或任何開場白。")
+            fallback = ["開發人員為了圖方便，將測試用資料庫與正式環境放在同一台伺服器上", "營運持續演練每三年做一次是否合規？"]
+        payload = {"model": model_name, "prompt": prompt, "stream": False, "keep_alive": "1h",
+                   "options": {"temperature": 0.85, "num_predict": 120}}
+        try:
+            res = self.http.post(OLLAMA_API_URL, json=payload, timeout=15)
+            if res.status_code == 200:
+                text = strip_think(res.json().get("response", ""))
+                lines = [re.sub(r'^[\d\.\-\*\s]+', '', ln).strip() for ln in text.split('\n') if ln.strip()]
+                if lines:
+                    return lines[:4]
+        except Exception:
+            pass
+        return fallback
+
+    # ---------- 檢索 ----------
+    def plan_query(self, query, model_name, mode="search"):
+        """請 llama 把口語提問改寫成 關鍵詞 + 一句假設條文;任何失敗都回 {} (退回同義詞表)。"""
+        if not USE_QUERY_REWRITE or not model_name:
+            return {}
+        task = "使用者提問" if mode == "search" else "稽核情境"
+        prompt = (
+            f"你是資訊安全管理制度 (ISMS) 程序書的檢索助手。請把下列{task}改寫成檢索資料,只輸出 JSON,格式:\n"
+            '{"keywords": ["6到8個繁體中文關鍵詞,含同義詞與程序書常用說法,英文縮寫可保留"], '
+            '"hypothetical_clause": "一句話,模擬程序書條文會怎麼寫,40字內"}\n'
+            f"{task}:{query}")
+        payload = {"model": model_name, "prompt": prompt, "stream": False, "format": "json", "keep_alive": "1h",
+                   "options": {"temperature": 0.0, "num_ctx": 2048, "num_predict": 220}}
+        try:
+            r = self.http.post(OLLAMA_API_URL, json=payload, timeout=(5, 60))
+            if r.status_code != 200:
+                return {}
+            obj = json.loads(strip_think(r.json().get("response", "")))
+            kws = [str(k).strip() for k in (obj.get("keywords") or []) if 1 < len(str(k).strip()) <= 20][:8]
+            hyde = str(obj.get("hypothetical_clause") or "").strip()[:80]
+            return {"keywords": kws, "hyde": hyde}
+        except Exception:
+            return {}
+
+    def _vector_rank(self, text, n, doc_code):
+        kw = {"query_texts": [text], "n_results": n}
+        if doc_code:
+            kw["where"] = {"doc_code": doc_code}
+        try:
+            res = self.collection.query(**kw)
+            return list(res["ids"][0]) if res["ids"] else []
+        except Exception:
+            return []
+
+    def _best_distance(self, text, doc_code):
+        """原始問句與最近條文的向量距離,用來判斷「程序書根本沒寫這件事」。"""
+        kw = {"query_texts": [text], "n_results": 1}
+        if doc_code:
+            kw["where"] = {"doc_code": doc_code}
+        try:
+            return self.collection.query(**kw)["distances"][0][0]
+        except Exception:
+            return 0.0
+
+    def out_of_scope(self, query, limit=None):
+        """問句點名條號時不判為範圍外;否則最近距離超過門檻視為程序書未涵蓋。"""
+        if CLAUSE_REF_RE.search(query):
+            return False
+        return self.last_best_distance > (limit or MAX_VECTOR_DISTANCE)
+
+    def _hybrid_retrieve(self, query, top_k, doc_code=None, plan=None):
+        plan = plan or {}
+        corpus = self._load_corpus()
+        if not corpus:
+            return []
+        fetch_k = top_k * 4
+        kws = plan.get("keywords", [])
+        hyde = plan.get("hyde", "")
+        expanded = expand_query(query + " " + " ".join(kws))
+        score = {}      # id -> RRF 分數
+
+        def add_ranks(ids, weight=1.0):
+            for r, cid in enumerate(ids):
+                score[cid] = score.get(cid, 0.0) + weight / (RRF_K + r + 1)
+
+        # 路徑 1:向量 (擴寫後問句、假設條文各一路)
+        n = max(1, min(fetch_k, len(corpus)))
+        self.last_best_distance = self._best_distance(query, doc_code)
+        add_ranks(self._vector_rank(expanded, n, doc_code))
+        if hyde:
+            add_ranks(self._vector_rank(hyde, n, doc_code))
+
+        # 路徑 2:BM25 (中文 bigram + 英文詞 + 條號)
+        qtoks = tokenize(expanded + " " + hyde)
+        if qtoks and self._bm25:
+            bm = self._bm25.scores(qtoks)
+            order = sorted((i for i, s in enumerate(bm) if s > 0
+                            and (not doc_code or corpus[i]["meta"].get("doc_code") == doc_code)),
+                           key=lambda i: -bm[i])[:fetch_k]
+            add_ranks([corpus[i]["id"] for i in order])
+
+        # 路徑 3:問句直接點名條號 (如「4.7.1 怎麼規定」)
+        refs = set(CLAUSE_REF_RE.findall(query))
+        by_id = {r["id"]: r for r in corpus}
+        if refs:
+            for r in corpus:
+                if r["meta"].get("clause_no") in refs and (not doc_code or r["meta"].get("doc_code") == doc_code):
+                    score[r["id"]] = score.get(r["id"], 0.0) + 0.05
+
+        # 微調:完整片語命中、頻率類問題、目的/範圍類條文降權
+        q = query.strip()
+        want_freq = bool(FREQ_RE.search(query))
+        items = []
+        for cid, s in score.items():
+            row = by_id.get(cid)
+            if not row:
+                continue
+            name, clause = split_doc(row["doc"])
+            if len(q) > 1 and q in clause:
+                s += 0.012
+            if want_freq and any(t in clause for t in FREQ_DOC_WORDS):
+                s += 0.006
+            if any(p in clause[:50] for p in LOW_VALUE_HEADS):
+                s -= 0.012
+            m = row["meta"]
+            items.append({"id": cid, "doc_code": m.get("doc_code", "UNKNOWN"), "name": name, "clause": clause,
+                          "clause_no": m.get("clause_no", ""), "path": m.get("path", ""),
+                          "kind": m.get("kind", "leaf"), "score": s})
+        items.sort(key=lambda x: -x["score"])
+
+        out, seen = [], set()
+        for it in items:
+            key = re.sub(r'\s+', '', it["clause"])
+            if key in seen:
+                continue
+            no = it["clause_no"]
+            if no and any(o["kind"] == "section" and o["doc_code"] == it["doc_code"]
+                          and no.startswith(o["clause_no"] + ".") for o in out):
+                continue        # 已有包含它的「整節」區塊
+            if no and it["kind"] == "section":
+                out = [o for o in out if not (o["doc_code"] == it["doc_code"] and o["clause_no"]
+                                              and o["clause_no"].startswith(no + "."))]
+            seen.add(key)
+            out.append(it)
+            if len(out) >= top_k:
+                break
+        return out[:top_k]
+
+    @staticmethod
+    def _label(it):
+        no = f" 條款 {it['clause_no']}" if it.get("clause_no") else ""
+        return f"{it['name']}{no}"
+
+    @staticmethod
+    def _numbered_context(items):
+        """依字數預算組出編號化的候選區塊,回傳 (context, 實際納入的 items)。"""
+        parts, used, kept = [], 0, []
+        for it in items:
+            path = f"\n(章節路徑:{it['path']})" if it.get("path") else ""
+            block = f"【候選 {len(kept) + 1}】文件:{AuditComplianceSystem._label(it)}{path}\n{it['clause']}"
+            if kept and used + len(block) > CONTEXT_CHAR_BUDGET:
+                break
+            parts.append(block)
+            used += len(block)
+            kept.append(it)
+        return "\n\n---\n\n".join(parts), kept
+
+    # ---------- 正向:合規查核 ----------
+    def verify_forward(self, scenario, model_name, callback=None):
+        self.stage("🔎 檢索條文中…")
+        plan = self.plan_query(scenario, model_name, "verify")
+        items = self._hybrid_retrieve(scenario, RETRIEVE_TOP_K_FORWARD, plan=plan)
+        if not items:
+            return "查無資料。"
+        if self.out_of_scope(scenario, MAX_VECTOR_DISTANCE_FORWARD):
+            return ("【判定結果】：資料不足無法判定\n【依據文件】：無\n【依據條文】：無\n"
+                    "【差異說明】：已載入的程序書中找不到與此情境相近的條文 (檢索距離超過門檻),未交由模型判定。")
+        context, kept = self._numbered_context(items)
+
+        system_msg = ("你是一台精準、客觀且『寧缺勿濫』的 ISO 27001 資安主導稽核引擎。"
+                      "嚴禁開場白與思考過程。絕對禁止張冠李戴:條文未實質涵蓋情境核心主題時,必須判定為「資料不足無法判定」。")
+        prompt = (
+            f"【參考條文】(每條前面有編號)：\n{context}\n\n【查核情境】：\n{scenario}\n\n"
+            "【判定規則】：\n"
+            "1. 先比對主題：條文若完全未涵蓋情境的核心作業，判定【資料不足無法判定】，引用編號填「無」。\n"
+            "2. 時間頻率：只拿「查核情境」文字裡實際出現的頻率與條文比較,情境沒提的數字不可自行編造;"
+            "情境的間隔比條文長 (或「從未/沒有」執行) →【不合規】;間隔相同或更短 →【合規】。\n"
+            "3. 數值下限：條文規定「至少 X」，情境小於 X →【不合規】；大於等於 X →【合規】。\n"
+            "4. id 填上方「候選 N」的 N (不是條款號碼,例如候選 3 的條款是 4.7.1,id 就填 3);資料不足時 id 填 0。\n"
+            "5. 優先引用條款號碼最細、最貼近情境的候選;不要複製條文內容。\n\n"
+            "輸出 JSON:verdict (合規/不合規/資料不足無法判定)、id、reason (兩句話以內)。\n"
+        )
+        schema = {"type": "object", "required": ["verdict", "id", "reason"], "properties": {
+            "verdict": {"type": "string", "enum": ["合規", "不合規", "資料不足無法判定"]},
+            "id": {"type": "integer"}, "reason": {"type": "string"}}}
+        self.stage(f"🤖 {model_name} 判讀合規性中…")
+        raw = self._call_llm_stream(prompt, model_name, system_msg, callback, max_tokens=300, fmt=schema)
+        if raw.startswith("["):
+            return raw
+        return self._assemble_forward(strip_think(raw), kept)
+
+    @staticmethod
+    def _assemble_forward(raw, kept):
+        try:
+            obj = json.loads(raw)
+            verdict, idx, why = obj["verdict"], int(obj["id"]) - 1, str(obj.get("reason", "")).strip()
+        except Exception:
+            return AuditComplianceSystem._assemble_forward_text(raw, kept)
+        if verdict != "資料不足無法判定" and not 0 <= idx < len(kept):
+            verdict, why = "資料不足無法判定", "(模型未引用有效條文，系統已自動降級) " + why
+        if verdict == "不合規" and re.search(r'超過|高於|優於|符合|滿足', why) and not re.search(r'不符合|未符合|未滿足|不滿足|不足', why):
+            why += "\n⚠️ 判定與說明疑似矛盾,請人工複核。"
+        if verdict == "資料不足無法判定":
+            doc, clause = "無", "無"
+        else:
+            doc, clause = AuditComplianceSystem._label(kept[idx]), kept[idx]["clause"]
+            if kept[idx].get("path"):
+                doc += f"\n【章節路徑】：{kept[idx]['path']}"
+        others = "；".join(f"{it['clause_no'] or '-'} {clause_title(it['clause'], 18)}"
+                          for it in kept[:3] if it is not (kept[idx] if verdict != "資料不足無法判定" else None))
+        return (f"【判定結果】：{verdict}\n【依據文件】：{doc}\n"
+                f"【依據條文】：{clause}\n【差異說明】：{why}\n【其他相關條文(供複核)】：{others}")
+
+    @staticmethod
+    def _assemble_forward_text(raw, kept):
+        m = re.search(r'【判定結果】\s*[:：]?\s*\[?\s*(不合規|合規|資料不足(?:無法判定)?)', raw)
+        if not m:
+            return raw          # 模型沒照格式,原樣顯示讓使用者自行判讀
+        verdict = "資料不足無法判定" if m.group(1).startswith("資料不足") else m.group(1)
+        ref = re.search(r'【引用編號】\s*[:：]?\s*\[?\s*(\d+)', raw)
+        why = re.search(r'【差異說明】\s*[:：]?\s*(.+)', raw, re.DOTALL)
+        why = why.group(1).strip() if why else ""
+
+        idx = int(ref.group(1)) - 1 if ref else None
+        if verdict != "資料不足無法判定" and (idx is None or not 0 <= idx < len(kept)):
+            # 沒有有效依據卻下結論 -> 視為不可信,降級
+            verdict, idx = "資料不足無法判定", None
+            why = "(模型未引用有效條文，系統已自動降級) " + why
+        if verdict == "資料不足無法判定":
+            doc, clause = "無", "無"
+        else:
+            doc = AuditComplianceSystem._label(kept[idx])
+            clause = kept[idx]["clause"]
+            if kept[idx].get("path"):
+                doc += f"\n【章節路徑】：{kept[idx]['path']}"
+        return (f"【判定結果】：{verdict}\n【依據文件】：{doc}\n"
+                f"【依據條文】：{clause}\n【差異說明】：{why}")
+    # ---------- 反向:規範檢索 ----------
+    def search_reverse(self, question, model_name, callback=None):
+        code = DOC_CODE_RE.search(question)
+        self.stage("🔎 檢索條文中…")
+        plan = self.plan_query(question, model_name, "search")
+        items = self._hybrid_retrieve(question, RETRIEVE_TOP_K_REVERSE, code.group(0).upper() if code else None,
+                                      plan=plan)
+        if not items:
+            return "查無相關完整條文"
+        if self.out_of_scope(question):
+            return "查無相關完整條文\n\n(已載入的程序書中沒有與此提問相近的條文;若確定應有,請檢查文件是否已匯入。)"
+        context, kept = self._numbered_context(items)
+
+        system_msg = ("你是一個專業且寧缺勿濫的 ISO 27001 資安法規檢索分析引擎。"
+                      "嚴禁開場白與結語。不相關的條文必須捨棄,絕對禁止為了湊數量而答非所問。")
+        prompt = (
+            f"【候選區塊】(每條前面有編號)：\n{context}\n\n【使用者提問】：\n{question}\n\n"
+            "【執行指令】：\n"
+            "1. 以嚴苛標準檢視：提問是「營運持續演練」,條文卻講「SFTP、管理審查會議」等無關主題,直接捨棄。\n"
+            "2. 只挑真正相關的候選,有幾條挑幾條,不要湊數;若全無關聯,ids 給空陣列。\n"
+            "3. 填「候選 N」的 N (不是條款號碼,例如候選 3 的條款是 4.7.1,就填 3)。\n"
+            "4. 同一主題若有「整節」與其子項,挑最貼近提問的那一個即可。\n\n"
+            "輸出 JSON:ids 陣列,內容為相關候選的 N。\n"
+        )
+        schema = {"type": "object", "required": ["ids"],
+                  "properties": {"ids": {"type": "array", "items": {"type": "integer"}}}}
+        self.stage(f"🤖 {model_name} 篩選相關條文中…")
+        raw = self._call_llm_stream(prompt, model_name, system_msg, callback, max_tokens=120, fmt=schema)
+        if raw.startswith("["):
+            return raw
+        return self._assemble_reverse(strip_think(raw), kept)
+
+    @staticmethod
+    def _format_reverse(kept, picked):
+        """picked: {索引: 來源標記};依檢索排序輸出條文區塊 (不含補充說明)。"""
+        blocks = []
+        for idx in sorted(picked):
+            it = kept[idx]
+            path = f"\n【章節路徑】：{it['path']}" if it.get("path") else ""
+            blocks.append(f"【文件出處】：{AuditComplianceSystem._label(it)}{path}\n"
+                          f"【來源】：{picked[idx]}\n【條款原文】：{it['clause']}")
+        return "\n\n".join(blocks)
+
+    @staticmethod
+    def _assemble_reverse(raw, kept):
+        ids = []
+        try:
+            data = json.loads(raw)
+            ids = [int(x) for x in (data.get("ids") or [])]
+        except Exception:
+            # 退路:從原文抓出「候選 N」或單獨的數字
+            ids = [int(x) for x in re.findall(r'(?:候選|編號)\s*[:：]?\s*\[?(\d+)', raw)]
+        picked = {}
+        for n in ids:
+            if 0 < n <= len(kept) and n - 1 not in picked:
+                picked[n - 1] = "AI 選取"
+        if picked:
+            # 小模型常漏選:檢索排序最前的幾條一律補上,並標明不是模型挑的
+            for idx in range(min(SUPPLEMENT_TOP, len(kept))):
+                picked.setdefault(idx, "檢索補充")
+            return AuditComplianceSystem._format_reverse(kept, picked)
+        hint = "\n".join(f"・{AuditComplianceSystem._label(it)}：{clause_title(it['clause'], 40)}" for it in kept[:3])
+        return "查無相關完整條文\n\n(檢索排序最接近的條文,僅供參考,模型判定與提問無直接關聯:)\n" + hint
+
+
