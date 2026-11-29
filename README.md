@@ -1,6 +1,6 @@
 # ISO Clause Search Docker
 
-在本機用 Ollama 的 llama3.1 / llama3.2 與 bge-m3，檢索 ISMS 程序書條文（反向檢索）與判定稽核情境是否合規（正向查核）的網頁服務，打包成 Docker 映像。程序書與索引都留在本機 volume，不會上傳。
+在本機用 Ollama 的 llama3.1 與 bge-m3，檢索 ISMS 程序書條文（反向檢索）與判定稽核情境是否合規（正向查核）的網頁服務，打包成 Docker 映像。程序書與索引都留在本機 volume，不會上傳。
 
 > 本專案只含程式，不含任何程序書內容。請自行在網頁中匯入你的 `.md` / `.txt` 程序書。
 
