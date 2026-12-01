@@ -5,10 +5,18 @@ services:
     container_name: isms-search
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8765:8765"        # 只開放給本機,不要改成 0.0.0.0
+      - "127.0.0.1:8765:8765"        # 只開放給本機。要讓區網使用,見 README「讓同事從其他電腦連線」
     environment:
       OLLAMA_HOST_URL: "http://host.docker.internal:11434"
+      ISMS_HTTPS: "1"                 # 啟用 HTTPS (沒有提供憑證時自動產生自簽憑證)
+      ISMS_REQUIRE_AUTH: "1"          # 強制登入
+      # --- 區網使用時才需要 (主機名稱或 IP,逗號分隔) ---
+      # ISMS_ALLOWED_HOSTS: "isms.company.local,192.168.1.10"
+      # ISMS_TLS_HOSTS: "isms.company.local,192.168.1.10"
+      # --- 使用公司簽發的憑證 (放在 ./data/tls/ 下) ---
+      # ISMS_TLS_CERT: "/data/tls/company.crt"
+      # ISMS_TLS_KEY: "/data/tls/company.key"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./data:/data                  # 程序書 (ISO27001/) 與向量索引 (audit_vector_db/)
+      - ./data:/data                  # 程序書、索引、帳號、憑證、稽核記錄

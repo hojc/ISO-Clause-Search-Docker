@@ -16,8 +16,8 @@
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:var(--fs)/1.65 -apple-system,"PingFang TC","Microsoft JhengHei UI","Noto Sans CJK TC",sans-serif;display:flex;flex-direction:column;height:100vh}
-header{background:var(--head);color:#fff;padding:12px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-header h1{font-size:18px;margin:0;font-weight:700;flex:1;min-width:260px}
+header{background:var(--head);color:#fff;padding:12px 24px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header h1{font-size:17px;margin:0;font-weight:700;flex:1;min-width:150px;white-space:nowrap}
 header label{color:#cbd5e1;font-size:12px;font-weight:600}
 select,button,textarea{font:inherit;color:inherit}
 select{padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
@@ -89,6 +89,7 @@ dialog select{width:100%}
 <header>
   <h1>🛡️ ISMS 程序書條文檢索與合規查核</h1>
   <span id="olChip" class="chip">偵測中…</span><label>模型</label><select id="model"></select>
+  <span id="userChip" class="chip" hidden></span><button class="btn ghost" id="bLogout" hidden>登出</button>
   <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
   <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx">📁 匯入資料夾</button>
   <button class="btn ghost" id="bDelete">🗑 刪除</button>
@@ -166,9 +167,11 @@ async function copy(text, what='內容'){
 async function api(path, body){
   const r = await fetch(path, body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   let j={}; try{ j=await r.json(); }catch(e){}
+  if(r.status===401){ location.href='/login'; throw new Error('請先登入'); }
   if(!r.ok) throw new Error(j.error || ('HTTP '+r.status));
   return j;
 }
+async function logout(){ try{ await api('/api/logout',{}); }catch(e){} location.href='/login'; }
 function parseFields(block){
   const parts = block.split(/【([^】]{1,16})】\s*[:：]?/); const o={};
   for(let i=1;i<parts.length-1;i+=2) o[parts[i]]=parts[i+1].trim();
@@ -204,6 +207,12 @@ async function refreshStatus(){
   applyOllama(s);
   $('#docs').textContent = `已載入程序書 ${s.docs.length} 份 · 條文區塊 ${s.chunks} 塊`;
   st.docs = s.docs; st.ready = s.ready;
+  // 登入資訊:啟用登入時顯示帳號與登出;非管理員隱藏匯入 / 刪除 / 重建索引
+  const au = s.auth || {enabled:false, role:'admin'};
+  $('#userChip').hidden = $('#bLogout').hidden = !au.enabled;
+  if(au.enabled) $('#userChip').textContent = `👤 ${au.user}${au.role==='admin'?'（管理員）':''}`;
+  st.isAdmin = au.role === 'admin';
+  ['bImport','bImportDir','bDelete','bReindex'].forEach(i=>{ $('#'+i).hidden = !st.isAdmin; });
   return s;
 }
 async function loadExamples(){
@@ -321,6 +330,7 @@ async function run(){
   const t0=Date.now(); st.ctrl=new AbortController();
   try{
     const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,query:q,model}),signal:st.ctrl.signal});
+    if(r.status===401){ location.href='/login'; return; }
     if(!r.ok){ const j=await r.json().catch(()=>({})); throw new Error(j.error||('HTTP '+r.status)); }
     const rd=r.body.getReader(); const dec=new TextDecoder(); let buf='', got=false;
     while(true){
@@ -421,7 +431,7 @@ $('#examples').onchange=e=>{ if(e.target.value){ $('#q').value=e.target.value; $
 $('#hist').onchange=e=>{ const v=e.target.value; if(v==='__clear__'){ localStorage.removeItem(HK); loadHist(); } else if(v){ $('#q').value=v; $('#q').focus(); } e.target.selectedIndex=0; };
 $('#q').addEventListener('keydown',e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode!==229){ e.preventDefault(); run(); } });
 document.addEventListener('keydown',e=>{ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); $('#q').focus(); } });
-$('#bGo').onclick=run; $('#bStop').onclick=stop;
+$('#bGo').onclick=run; $('#bStop').onclick=stop; $('#bLogout').onclick=logout;
 $('#bCopyQ').onclick=()=>{ const q=$('#q').value.trim(); if(q) copy(q,'提問'); };
 $('#bClear').onclick=()=>{ $('#q').value=''; $('#q').focus(); };
 $('#bCopyAll').onclick=()=>copy(plainText(),'全部結果');

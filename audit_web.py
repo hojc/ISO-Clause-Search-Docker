@@ -1,39 +1,75 @@
 # -*- coding: utf-8 -*-
 """
-ISMS 程序書條文檢索 —— 本機網頁版
+ISMS 程序書條文檢索 —— 網頁版 (支援 HTTPS 與帳號登入)
 
-啟動:  python3 audit_web.py            (預設 http://127.0.0.1:8765 ,會自動開啟瀏覽器)
-       python3 audit_web.py --port 9000 --no-browser
+只在本機使用 (預設,不需登入):
+    python3 audit_web.py                 → http://127.0.0.1:8765
 
-只綁定 127.0.0.1,僅限本機使用。檢索核心沿用 audit_core.py,不需要 Tkinter。
+啟用登入與 HTTPS:
+    python3 audit_web.py --add-user admin --role admin     (建立帳號,會提示輸入密碼)
+    python3 audit_web.py --https                            → https://127.0.0.1:8765 (自動產生自簽憑證)
+    python3 audit_web.py --https --cert 公司憑證.crt --key 公司憑證.key
+
+帳號管理:  --add-user 名稱 [--role admin|user] [--password-stdin]   (已存在的帳號則是改密碼)
+           --del-user 名稱     --list-users
+詳細說明見 README。檢索核心沿用 audit_core.py,不需要 Tkinter。
 """
 import argparse
 import base64
+import getpass
 import json
 import os
-import sys
 import re
 import shutil
+import ssl
+import sys
 import tempfile
 import threading
 import time
 import webbrowser
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 import requests
 
+import audit_auth as auth
 import audit_core as core
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
+DATA_DIR = core.BASE_DIR
 MAX_UPLOAD = 20 * 1024 * 1024          # 單檔上限 20 MB
 MAX_BATCH = 40 * 1024 * 1024           # 一次匯入的總大小上限 40 MB
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
+COOKIE = "isms_session"
+ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete"}
+
 system = None
-query_lock = threading.Lock()           # 同時只跑一個查詢 (本機單人使用)
+query_lock = threading.Lock()           # Ollama 一次只處理一個查詢
+query_owner = {"user": ""}
 job = {"running": False, "name": "", "message": "", "ok": True}
 job_lock = threading.Lock()
+
+users = auth.UserStore(os.path.join(DATA_DIR, "users.json"))
+sessions = auth.SessionStore(float(os.environ.get("ISMS_SESSION_HOURS", "8")))
+throttle = auth.LoginThrottle()
+alog = auth.AccessLog(os.path.join(DATA_DIR, "access.log"))
+CFG = {"require_auth": os.environ.get("ISMS_REQUIRE_AUTH") == "1", "tls": False, "hsts": False,
+       "allowed": set(LOCAL_HOSTNAMES)}
+
+CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+
+def auth_enabled():
+    """已建立任何帳號,或明確要求 (ISMS_REQUIRE_AUTH=1 / --require-auth) 時才啟用登入。"""
+    return CFG["require_auth"] or users.has_users()
+
+
+def audit(event, user="", ip="", **detail):
+    if auth_enabled():
+        alog.write(event, user, ip, **detail)
 
 
 def start_job(name, fn):
@@ -70,19 +106,21 @@ def ollama_state():
             "embed_model": core.EMBED_MODEL}
 
 
-def status_payload():
+def status_payload(sess):
     docs = system.list_docs()
     try:
         chunks = system.collection.count()
     except Exception:
         chunks = 0
-    out = {"docs": docs, "chunks": chunks, "ready": chunks > 0, "job": dict(job), "busy": query_lock.locked()}
+    out = {"docs": docs, "chunks": chunks, "ready": chunks > 0, "job": dict(job), "busy": query_lock.locked(),
+           "auth": {"enabled": not sess.get("anon"), "user": "" if sess.get("anon") else sess["user"],
+                    "role": sess["role"]}}
     out.update(ollama_state())
     return out
 
 
 def _hostname(netloc):
-    """'localhost:8765' → 'localhost';只認本機名稱 (容器內對外埠號可能與本機不同,所以不比對埠號)。"""
+    """'localhost:8765' → 'localhost' (不比對埠號:容器對外埠號可能與容器內不同)。"""
     h = (netloc or "").strip().lower()
     if h.startswith("["):
         return h.split("]")[0] + "]"
@@ -90,34 +128,79 @@ def _hostname(netloc):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ISMSSearch/1"
+    server_version = "ISMSSearch/2"
+    timeout = 120           # 讀取逾時:也涵蓋 TLS 握手,避免連線卡住
 
-    def log_message(self, fmt, *args):      # 安靜一點
+    def log_message(self, fmt, *args):
         pass
 
-    # ---- 安全檢查:只接受本機網址 (擋 DNS rebinding 與跨站請求) ----
+    # ---- Host / Origin:只接受設定允許的名稱 (擋 DNS rebinding 與跨站請求) ----
     def _check_host(self):
-        if _hostname(self.headers.get("Host")) not in LOCAL_HOSTNAMES:
-            self._send(403, {"error": "forbidden host"})
+        if _hostname(self.headers.get("Host")) not in CFG["allowed"]:
+            self._send(403, {"error": "forbidden host (若從其他電腦連線,請設定 ISMS_ALLOWED_HOSTS)"})
             return False
         return True
 
     def _check_origin(self):
         origin = self.headers.get("Origin")
-        if origin and _hostname(urlparse(origin).netloc) not in LOCAL_HOSTNAMES:
+        if origin and _hostname(urlparse(origin).netloc) not in CFG["allowed"]:
             self._send(403, {"error": "forbidden origin"})
             return False
         return True
 
-    def _send(self, code, obj, ctype="application/json; charset=utf-8"):
+    def _ip(self):
+        return self.client_address[0]
+
+    def _session(self):
+        """回傳目前登入者;未啟用登入時視為本機管理員;未登入回傳 None。"""
+        if not auth_enabled():
+            return {"user": "", "role": "admin", "anon": True, "token": None}
+        try:
+            c = SimpleCookie(self.headers.get("Cookie", ""))
+            tok = c[COOKIE].value if COOKIE in c else None
+        except Exception:
+            tok = None
+        s = sessions.get(tok)
+        if not s:
+            return None
+        u = users.get(s["user"])
+        if not u:
+            sessions.destroy(tok)
+            return None
+        if s.get("ph") != u["hash"]:           # 密碼被改過 → 舊連線階段失效
+            sessions.destroy(tok)
+            return None
+        s["role"] = u.get("role", "user")
+        s["token"] = tok
+        return s
+
+    def _send(self, code, obj, ctype="application/json; charset=utf-8", headers=None):
         body = obj if isinstance(obj, (bytes, bytearray)) else json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
+        if CFG["hsts"]:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _redirect(self, to):
+        self._send(302, b"", "text/plain", {"Location": to})
+
+    def _cookie(self, value, clear=False):
+        parts = [f"{COOKIE}={value}", "HttpOnly", "SameSite=Strict", "Path=/"]
+        if CFG["tls"]:
+            parts.append("Secure")
+        if clear:
+            parts.append("Max-Age=0")
+        return "; ".join(parts)
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -125,19 +208,36 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("內容過大")
         return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
 
+    def _page(self, name):
+        with open(os.path.join(WEB_DIR, name), "rb") as f:
+            return self._send(200, f.read(), "text/html; charset=utf-8")
+
     # ---- GET ----
     def do_GET(self):
         if not self._check_host():
             return
         u = urlparse(self.path)
-        if u.path in ("/", "/index.html"):
-            with open(os.path.join(WEB_DIR, "index.html"), "rb") as f:
-                return self._send(200, f.read(), "text/html; charset=utf-8")
-        if u.path == "/api/status":
-            return self._send(200, status_payload())
-        if u.path == "/api/job":
+        path = u.path
+        if path == "/healthz":
+            return self._send(200, {"ok": True})
+        if path == "/api/auth/info":
+            return self._send(200, {"enabled": auth_enabled(), "configured": users.has_users(), "https": CFG["tls"]})
+        sess = self._session()
+        if path == "/login":
+            if sess:                        # 已登入,或未啟用登入
+                return self._redirect("/")
+            return self._page("login.html")
+        if sess is None:
+            if path in ("/", "/index.html"):
+                return self._redirect("/login")
+            return self._send(401, {"error": "請先登入", "login": True})
+        if path in ("/", "/index.html"):
+            return self._page("index.html")
+        if path == "/api/status":
+            return self._send(200, status_payload(sess))
+        if path == "/api/job":
             return self._send(200, dict(job))
-        if u.path == "/api/examples":
+        if path == "/api/examples":
             q = parse_qs(u.query)
             mode = (q.get("mode") or ["search"])[0]
             model = (q.get("model") or [""])[0]
@@ -156,28 +256,75 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(400, {"error": str(e)})
         path = urlparse(self.path).path
+        if path == "/api/login":
+            return self._login(data)
+        sess = self._session()
+        if sess is None:
+            return self._send(401, {"error": "請先登入", "login": True})
+        if path == "/api/logout":
+            sessions.destroy(sess.get("token"))
+            audit("logout", sess["user"], self._ip())
+            return self._send(200, {"ok": True}, headers={"Set-Cookie": self._cookie("", clear=True)})
+        if path in ADMIN_PATHS and sess["role"] != "admin":
+            return self._send(403, {"error": "需要管理員權限"})
         try:
             if path == "/api/query":
-                return self._query(data)
+                return self._query(data, sess)
             if path == "/api/cancel":
+                if (query_lock.locked() and query_owner["user"] and sess["role"] != "admin"
+                        and query_owner["user"].lower() != sess["user"].lower()):
+                    return self._send(403, {"error": "這個查詢不是你送出的"})
                 system.cancel_event.set()
                 return self._send(200, {"ok": True})
             if path == "/api/reindex":
+                audit("reindex", sess["user"], self._ip())
                 ok = start_job("重建索引", system.init_all_documents)
                 return self._send(200 if ok else 409, {"started": ok})
             if path == "/api/import":
-                return self._import(data)
+                return self._import(data, sess)
             if path == "/api/delete":
                 name = str(data.get("filename", ""))
                 if name not in system.list_docs():
                     return self._send(404, {"error": "找不到該檔案"})
+                audit("delete", sess["user"], self._ip(), file=name)
                 ok = start_job("刪除", lambda: system.delete_document(name))
                 return self._send(200 if ok else 409, {"started": ok})
         except Exception as e:
             return self._send(500, {"error": str(e)})
         self._send(404, {"error": "not found"})
 
-    def _import(self, data):
+    def _login(self, data):
+        ip = self._ip()
+        if not auth_enabled():
+            return self._send(400, {"error": "尚未啟用登入"})
+        if not users.has_users():
+            return self._send(503, {"error": "尚未建立任何帳號。請在伺服器上執行:python audit_web.py --add-user <帳號> --role admin",
+                                    "no_users": True})
+        username = str(data.get("username", "")).strip()
+        password = str(data.get("password", ""))
+        k_user, k_ip = f"u|{ip}|{username.lower()[:64]}", f"ip|{ip}"
+        wait = max(throttle.remaining(k_user), throttle.remaining(k_ip))
+        if wait:
+            return self._send(429, {"error": f"登入失敗次數過多,請 {wait} 秒後再試", "retry": wait},
+                              headers={"Retry-After": str(wait)})
+        u = users.get(username) if len(username) <= 64 and len(password) <= 256 else None
+        if u:
+            ok = auth.verify_password(password, u["hash"])
+        else:
+            auth.burn_time(password[:256])
+            ok = False
+        if not ok:
+            throttle.fail(k_user)
+            throttle.fail(k_ip, free=20)
+            audit("login_fail", username[:64], ip)
+            return self._send(401, {"error": "帳號或密碼錯誤"})
+        throttle.ok(k_user)
+        name, role = u.get("name", username), u.get("role", "user")
+        tok = sessions.create(name, role, ph=u["hash"])
+        audit("login_ok", name, ip)
+        self._send(200, {"ok": True, "user": name, "role": role}, headers={"Set-Cookie": self._cookie(tok)})
+
+    def _import(self, data, sess):
         """一次匯入多個檔案:{"files":[{"filename":..,"content":base64},...]};單檔舊格式也接受。"""
         files = data.get("files")
         if files is None:
@@ -213,6 +360,7 @@ class Handler(BaseHTTPRequestHandler):
         if not accepted:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return self._send(400, {"error": "沒有可匯入的檔案", "results": rejected})
+        audit("import", sess["user"], self._ip(), files=list(accepted)[:50])
 
         def work():
             job.update(total=len(accepted) + len(rejected), done=len(rejected), results=list(rejected))
@@ -235,20 +383,25 @@ class Handler(BaseHTTPRequestHandler):
             shutil.rmtree(tmp_dir, ignore_errors=True)
         self._send(200 if ok else 409, {"started": ok, "accepted": len(accepted), "rejected": rejected})
 
-    def _query(self, data):
+    def _query(self, data, sess):
         mode = "search" if data.get("mode") == "search" else "verify"
         question = str(data.get("query", "")).strip()
         model = str(data.get("model", "")).strip()
         if not question:
             return self._send(400, {"error": "請輸入提問"})
+        if len(question) > 4000:
+            return self._send(400, {"error": "提問過長 (上限 4000 字)"})
         if not system.is_db_ready():
             return self._send(409, {"error": "尚無索引,請先匯入程序書或重建索引"})
         if not query_lock.acquire(blocking=False):
-            return self._send(409, {"error": "上一個查詢還在進行中"})
+            return self._send(409, {"error": "目前有另一個查詢進行中,請稍候再試"})
+        query_owner["user"] = sess["user"]
+        audit("query", sess["user"], self._ip(), mode=mode, model=model)
         # NDJSON 串流:{"stage":..} / {"progress":n} ... 最後 {"result":..,"elapsed":..}
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
         alive = {"ok": True}
@@ -281,26 +434,133 @@ class Handler(BaseHTTPRequestHandler):
             emit({"result": res, "elapsed": round(time.time() - t0, 2), "mode": mode, "model": model})
         finally:
             system.stage = lambda s: None
+            query_owner["user"] = ""
             query_lock.release()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    ssl_ctx = None
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        if self.ssl_ctx:            # 握手延後到工作執行緒第一次讀取,慢速連線不會卡住 accept
+            sock = self.ssl_ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, OSError)):      # 握手失敗、連線中斷:不印堆疊
+            return
+        super().handle_error(request, client_address)
+
+
+def manage_users(a):
+    """帳號管理指令;回傳 True 表示已處理 (程式不再啟動伺服器)。"""
+    if a.list_users:
+        rows = users.list()
+        print("尚未建立任何帳號。" if not rows else "\n".join(f"{n}\t{r}" for n, r in rows))
+        return True
+    if a.del_user:
+        try:
+            users.delete(a.del_user)
+        except ValueError as e:
+            sys.exit(f"失敗:{e}")
+        alog.write("user_deleted", "(cli)", "", target=a.del_user)
+        print(f"已刪除帳號 {a.del_user}")
+        return True
+    if a.add_user:
+        name = a.add_user.strip()
+        existing = users.get(name)
+        role = a.role or (existing or {}).get("role") or ("admin" if users.admin_count() == 0 else "user")
+        if a.password_stdin:
+            pw = sys.stdin.readline().rstrip("\r\n")
+        else:
+            pw = getpass.getpass(f"{'更新' if existing else '新增'}帳號 {name} 的密碼 (至少 {auth.MIN_PASSWORD_LEN} 字元): ")
+            if pw != getpass.getpass("再輸入一次: "):
+                sys.exit("兩次輸入不一致,未變更。")
+        problem = auth.check_password_strength(pw)
+        if problem:
+            sys.exit(f"失敗:{problem}")
+        try:
+            users.set_user(name, pw, role)
+        except ValueError as e:
+            sys.exit(f"失敗:{e}")
+        alog.write("user_set", "(cli)", "", target=name, role=role, updated=bool(existing))
+        print(f"已{'更新' if existing else '建立'}帳號 {name} (角色:{role})")
+        return True
+    return False
 
 
 def main():
     global system
-    ap = argparse.ArgumentParser()
+    env = os.environ.get
+    ap = argparse.ArgumentParser(description="ISMS 條文檢索網頁版")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--host", default="127.0.0.1",
-                    help="綁定位址。預設只限本機;Docker 內須用 0.0.0.0,並由 docker 只對 127.0.0.1 發佈埠號")
+                    help="綁定位址。預設只限本機;Docker 內須用 0.0.0.0,並由 docker 控制對外發佈的位址")
+    ap.add_argument("--https", action="store_true", default=env("ISMS_HTTPS") == "1", help="啟用 HTTPS (環境變數 ISMS_HTTPS=1)")
+    ap.add_argument("--cert", default=env("ISMS_TLS_CERT"), help="憑證檔 (PEM);未提供則自動產生自簽憑證")
+    ap.add_argument("--key", default=env("ISMS_TLS_KEY"), help="私鑰檔 (PEM)")
+    ap.add_argument("--tls-hosts", default=env("ISMS_TLS_HOSTS", ""),
+                    help="自簽憑證要包含的主機名稱或 IP,逗號分隔 (環境變數 ISMS_TLS_HOSTS)")
+    ap.add_argument("--allowed-hosts", default=env("ISMS_ALLOWED_HOSTS", ""),
+                    help="允許的連線網址主機名稱,逗號分隔;從其他電腦連線時必填 (環境變數 ISMS_ALLOWED_HOSTS)")
+    ap.add_argument("--require-auth", action="store_true", help="強制登入:即使尚未建立帳號也不開放使用 (環境變數 ISMS_REQUIRE_AUTH=1)")
+    ap.add_argument("--add-user", metavar="帳號", help="建立帳號,或對已存在的帳號改密碼")
+    ap.add_argument("--role", choices=auth.ROLES, help="角色:admin 可匯入/刪除/重建索引,user 只能檢索 (預設:第一個帳號為 admin)")
+    ap.add_argument("--password-stdin", action="store_true", help="從標準輸入讀密碼 (給腳本用;一般請不加,改用互動輸入)")
+    ap.add_argument("--del-user", metavar="帳號")
+    ap.add_argument("--list-users", action="store_true")
     a = ap.parse_args()
+
+    if manage_users(a):
+        return
+    if a.require_auth:
+        CFG["require_auth"] = True
+    split = lambda s: [x.strip() for x in (s or "").split(",") if x.strip()]
+    tls_hosts = split(a.tls_hosts)
+    for h in split(a.allowed_hosts) + tls_hosts:
+        h = h.lower()
+        CFG["allowed"].add(f"[{h}]" if ":" in h and not h.startswith("[") else h)       # IPv6 要加方括號
+
+    ssl_ctx, fp = None, ""
+    if a.https or a.cert or a.key:
+        try:
+            if a.cert and a.key:
+                cert, key = a.cert, a.key
+                CFG["hsts"] = True          # 使用者自備的正式憑證才送 HSTS (自簽憑證送了會讓瀏覽器無法略過警告)
+            else:
+                cert, key, fp = auth.ensure_self_signed(os.path.join(DATA_DIR, "tls"), tls_hosts)
+            ssl_ctx = auth.make_ssl_context(cert, key)
+        except ImportError:
+            sys.exit("產生自簽憑證需要 cryptography 套件:pip install cryptography (或用 --cert / --key 提供憑證)")
+        except Exception as e:
+            sys.exit(f"HTTPS 設定失敗:{e}")
+        CFG["tls"] = True
+
     system = core.AuditComplianceSystem()
-    if a.host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"⚠️ 已綁定 {a.host}:請確認對外埠號只開放給本機 (docker 請用 127.0.0.1:埠號 發佈)。")
+    local_only = a.host in ("127.0.0.1", "localhost", "::1")
+    if not local_only:
+        if not auth_enabled():
+            print(f"⚠️ 已綁定 {a.host} 且尚未啟用登入:請確認對外埠號只開放給本機 (docker 請用 127.0.0.1:埠號 發佈),或先建立帳號。")
+        elif not CFG["tls"]:
+            print("⚠️ 已啟用登入但沒有 HTTPS:密碼會以明文在網路上傳送,建議加上 --https。")
+    if CFG["require_auth"] and not users.has_users():
+        print("⚠️ 已要求登入但尚未建立帳號,目前沒有人能使用。請執行:python audit_web.py --add-user <帳號> --role admin")
     try:
-        httpd = ThreadingHTTPServer((a.host, a.port), Handler)
+        httpd = Server((a.host, a.port), Handler)
     except OSError as e:
         sys.exit(f"無法使用連接埠 {a.port}:{e}\n可改用 --port 其他數字,或確認是否已有另一個視窗在執行。")
-    url = f"http://127.0.0.1:{a.port}"
-    print(f"ISMS 條文檢索 (網頁版) 已啟動:{url}\n關閉此視窗或按 Ctrl+C 即可結束。")
+    httpd.ssl_ctx = ssl_ctx
+    scheme = "https" if ssl_ctx else "http"
+    url = f"{scheme}://127.0.0.1:{a.port}"
+    print(f"ISMS 條文檢索 (網頁版) 已啟動:{url}")
+    print(f"  登入:{'已啟用 (' + str(len(users.list())) + ' 個帳號)' if auth_enabled() else '未啟用 (僅本機使用)'}"
+          f"　HTTPS:{'已啟用' if ssl_ctx else '未啟用'}")
+    if fp:
+        print(f"  自簽憑證指紋 (SHA-256):{fp}\n  瀏覽器會顯示「不安全」警告,核對指紋後可繼續;或改用 --cert/--key 提供公司憑證。")
+    print("關閉此視窗或按 Ctrl+C 即可結束。")
     if not a.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:

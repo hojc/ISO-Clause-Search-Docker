@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登入｜ISMS 程序書條文檢索</title>
+<style>
+:root{--bg:#f1f5f9;--card:#fff;--line:#e2e8f0;--ink:#0f172a;--sub:#64748b;--head:#0f172a;--blue:#2563eb;--blue-d:#1d4ed8;--bad:#dc2626;--ok:#16a34a;--warn:#d97706}
+@media (prefers-color-scheme: dark){:root{--bg:#0b1220;--card:#111a2e;--line:#243049;--ink:#e5e7eb;--sub:#94a3b8;--head:#060b16}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,"PingFang TC","Microsoft JhengHei UI","Noto Sans CJK TC",sans-serif}
+.box{width:380px;max-width:92vw;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.12);overflow:hidden}
+.top{background:var(--head);color:#fff;padding:20px 24px}
+.top h1{margin:0;font-size:18px}
+.top p{margin:4px 0 0;font-size:12px;color:#94a3b8}
+form{padding:22px 24px 24px}
+label{display:block;font-size:12px;font-weight:700;color:var(--sub);margin:12px 0 4px}
+input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;outline:none}
+input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(37,99,235,.15)}
+button{width:100%;margin-top:18px;padding:11px;border:0;border-radius:8px;background:var(--blue);color:#fff;font:inherit;font-weight:700;cursor:pointer}
+button:hover{background:var(--blue-d)} button:disabled{opacity:.5;cursor:not-allowed}
+#msg{min-height:22px;margin-top:12px;font-size:13px;color:var(--bad);white-space:pre-wrap}
+#msg.info{color:var(--warn)}
+.foot{padding:10px 24px;border-top:1px solid var(--line);font-size:12px;color:var(--sub);display:flex;justify-content:space-between}
+.tag{font-weight:700}.tag.ok{color:var(--ok)}.tag.no{color:var(--warn)}
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="top"><h1>🛡️ ISMS 程序書條文檢索</h1><p>請登入後使用</p></div>
+  <form id="f" autocomplete="on">
+    <label for="u">帳號</label><input id="u" name="username" autocomplete="username" autofocus required maxlength="64">
+    <label for="p">密碼</label><input id="p" name="password" type="password" autocomplete="current-password" required maxlength="256">
+    <button id="b" type="submit">登入</button>
+    <div id="msg" role="alert"></div>
+  </form>
+  <div class="foot"><span>連線：<span id="tls" class="tag">…</span></span><span>忘記密碼請洽管理員</span></div>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+let timer=null;
+fetch('/api/auth/info').then(r=>r.json()).then(i=>{
+  const t=$('#tls'); t.textContent=i.https?'🔒 HTTPS':'未加密 (HTTP)'; t.className='tag '+(i.https?'ok':'no');
+  if(!i.configured){ const m=$('#msg'); m.className='info'; m.textContent='尚未建立任何帳號。\n請管理員在伺服器上執行：\npython audit_web.py --add-user <帳號> --role admin'; $('#b').disabled=true; }
+}).catch(()=>{});
+function lock(sec){
+  clearInterval(timer); const b=$('#b'); b.disabled=true;
+  timer=setInterval(()=>{ sec--; if(sec<=0){ clearInterval(timer); b.disabled=false; b.textContent='登入'; $('#msg').textContent=''; } else b.textContent=`請等待 ${sec} 秒`; },1000);
+  b.textContent=`請等待 ${sec} 秒`;
+}
+$('#f').addEventListener('submit',async e=>{
+  e.preventDefault(); const m=$('#msg'), b=$('#b'); m.className=''; m.textContent=''; b.disabled=true; b.textContent='登入中…';
+  try{
+    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#u').value,password:$('#p').value})});
+    const j=await r.json().catch(()=>({}));
+    if(r.ok){ location.href='/'; return; }
+    m.textContent=j.error||('登入失敗 (HTTP '+r.status+')'); $('#p').value=''; $('#p').focus();
+    if(r.status===429&&j.retry){ lock(j.retry); return; }
+    if(j.no_users){ m.className='info'; return; }
+  }catch(err){ m.textContent='無法連線到服務：'+err.message; }
+  b.disabled=false; b.textContent='登入';
+});
+</script>
+</body>
+</html>

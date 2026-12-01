@@ -23,13 +23,53 @@ docker run -d --name isms-search --restart unless-stopped \
   -v isms-data:/data \
   isms-search:latest
 ```
-開啟瀏覽器：http://127.0.0.1:8765
+接著**建立第一個管理員帳號**（映像預設強制登入與 HTTPS，沒有帳號就沒有人能使用）：
+```
+docker exec -it isms-search python audit_web.py --add-user admin --role admin
+```
+依提示輸入兩次密碼（至少 10 字元）。然後開啟瀏覽器：[https://127.0.0.1:8765](https://127.0.0.1:8765)
 
-- `-p 127.0.0.1:8765:8765` 只開放給本機，**請勿改成 0.0.0.0 或省略 127.0.0.1**，服務沒有登入驗證。
-- `-v isms-data:/data` 把程序書與向量索引存在 Docker volume，更新映像或刪除容器後資料仍在。
+- 第一次開啟會出現「連線不是私人連線」警告，因為憑證是容器自己產生的自簽憑證。可以先看容器記錄裡的憑證指紋（`docker logs isms-search`），核對後選「進階 → 繼續前往」；要消除警告請用公司憑證（見下方「HTTPS 與憑證」）。
+- `-p 127.0.0.1:8765:8765` 只開放給本機。要讓同事從其他電腦連線，請看「讓同事從其他電腦連線」。
+- `-v isms-data:/data` 把程序書、向量索引、帳號、憑證與稽核記錄存在 Docker volume，更新映像或刪除容器後資料仍在。
 - 也可改用 compose：`docker compose up -d`（資料存在資料夾旁的 `./data`）。
 
 Mac 使用 Colima 時，先執行 `export DOCKER_HOST=unix:///Users/<帳號>/.colima/default/docker.sock`。
+
+## 帳號與權限
+| 角色 | 可做的事 |
+|---|---|
+| `admin` 管理員 | 檢索、正向查核，加上匯入、刪除程序書、重建索引 |
+| `user` 一般使用者 | 檢索、正向查核；看不到匯入、刪除、重建索引 |
+
+帳號管理都在伺服器上用指令做，不需要重啟服務，改動立刻生效：
+```
+docker exec -it isms-search python audit_web.py --add-user alice --role user   # 新增
+docker exec -it isms-search python audit_web.py --add-user alice               # 已存在的帳號 = 改密碼 (舊的登入狀態會失效)
+docker exec -it isms-search python audit_web.py --del-user alice               # 刪除 (對方目前的登入立刻失效)
+docker exec -it isms-search python audit_web.py --list-users
+```
+- 第一個帳號預設為管理員；不能刪除最後一位管理員。
+- 密碼以 PBKDF2-SHA256（60 萬次）雜湊後存在 `/data/users.json`（權限 0600），不存明文。
+- 連續登入失敗 5 次會鎖定 30 秒，之後每次加倍，最長 15 分鐘。
+- 登入狀態閒置 8 小時失效（環境變數 `ISMS_SESSION_HOURS` 可調）。Cookie 設為 HttpOnly、SameSite=Strict，HTTPS 下加 Secure。
+- 稽核記錄在 `/data/access.log`（每行一筆 JSON）：登入成功與失敗、登出、匯入、刪除、重建索引、帳號異動，以及每次查詢的帳號與模式。**不記錄密碼與提問內容。**
+
+## HTTPS 與憑證
+- 預設自動產生自簽憑證（ECDSA P-256，有效 397 天，存在 `/data/tls/`）。到期前 30 天或主機名稱清單改變時，下次啟動會自動重新產生。
+- 使用公司簽發的憑證：把憑證與私鑰放進 `/data/tls/`，並設定環境變數  
+  `-e ISMS_TLS_CERT=/data/tls/company.crt -e ISMS_TLS_KEY=/data/tls/company.key`。  
+  使用自備憑證時才會送出 HSTS 標頭（自簽憑證不送，否則瀏覽器會連「繼續前往」都不給點）。
+- 只支援 TLS 1.2 以上。
+
+## 讓同事從其他電腦連線
+只在「已建立帳號、已啟用 HTTPS」之後才這樣做。
+1. 發佈埠號改成區網可連：`-p 8765:8765`（或指定本機區網 IP）。
+2. 設定允許的網址與憑證名稱（填同事實際輸入的主機名稱或 IP）：  
+   `-e ISMS_ALLOWED_HOSTS=isms.company.local,192.168.1.10 -e ISMS_TLS_HOSTS=isms.company.local,192.168.1.10`  
+   沒有設定時，從其他電腦連線會被擋下（回 `forbidden host`），這是防止偽造主機名稱的保護。
+3. 若更改 `ISMS_TLS_HOSTS`，自簽憑證會在下次啟動重新產生，同事要重新信任。
+4. 這個服務沒有內建防火牆或單一登入；請用公司防火牆限制來源，不要放到網際網路上。
 
 ## 使用
 1. 頁面右上角的「Ollama 已連線 · N 個模型」會每 8 秒重新偵測；新下載或移除模型後，模型下拉選單會自動更新。
@@ -61,3 +101,14 @@ docker buildx build --platform linux/amd64 -t isms-search:latest --load .
 # 匯出成檔案給別台電腦
 docker save isms-search:latest | gzip > isms-search_image.tar.gz
 ```
+
+## 不用 Docker、直接用 Python 執行時
+```
+pip install -r requirements.txt
+python3 audit_web.py                                       # 預設:只限本機、不需登入、HTTP
+python3 audit_web.py --add-user admin --role admin          # 建立帳號後,下次啟動自動要求登入
+python3 audit_web.py --https                                # 啟用 HTTPS (自簽憑證存在程式旁的 tls/ 資料夾)
+python3 audit_web.py --https --cert 公司.crt --key 公司.key  # 使用公司憑證
+python3 audit_web.py --require-auth                         # 即使還沒有帳號也不開放使用
+```
+資料 (users.json、tls/、access.log) 存在 `AUDIT_BASE_DIR`，沒設定時是程式所在資料夾。

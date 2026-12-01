@@ -7,3 +7,9 @@ audit_vector_db/
 ISO27001/
 query_history.json
 .DS_Store
+users.json
+tls/
+access.log*
+*.key
+*.pem
+*.crt
