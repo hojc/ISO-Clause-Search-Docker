@@ -475,9 +475,15 @@ def manage_users(a):
         if a.password_stdin:
             pw = sys.stdin.readline().rstrip("\r\n")
         else:
-            pw = getpass.getpass(f"{'更新' if existing else '新增'}帳號 {name} 的密碼 (至少 {auth.MIN_PASSWORD_LEN} 字元): ")
-            if pw != getpass.getpass("再輸入一次: "):
-                sys.exit("兩次輸入不一致,未變更。")
+            if not sys.stdin.isatty():
+                sys.exit("失敗:這個指令要在互動式終端機輸入密碼。用 Docker 時請在指令加上 -it (例如 docker exec -it ...);"
+                         "要從腳本傳入密碼,請改用 --password-stdin。")
+            try:
+                pw = getpass.getpass(f"{'更新' if existing else '新增'}帳號 {name} 的密碼 (至少 {auth.MIN_PASSWORD_LEN} 字元): ")
+                if pw != getpass.getpass("再輸入一次: "):
+                    sys.exit("兩次輸入不一致,未變更。")
+            except (EOFError, KeyboardInterrupt):
+                sys.exit("已取消,未變更。")
         problem = auth.check_password_strength(pw)
         if problem:
             sys.exit(f"失敗:{problem}")

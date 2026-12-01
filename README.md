@@ -55,6 +55,22 @@ docker exec -it isms-search python audit_web.py --list-users
 - 登入狀態閒置 8 小時失效（環境變數 `ISMS_SESSION_HOURS` 可調）。Cookie 設為 HttpOnly、SameSite=Strict，HTTPS 下加 Secure。
 - 稽核記錄在 `/data/access.log`（每行一筆 JSON）：登入成功與失敗、登出、匯入、刪除、重建索引、帳號異動，以及每次查詢的帳號與模式。**不記錄密碼與提問內容。**
 
+### 建立帳號失敗時
+| 看到的訊息 | 原因與做法 |
+|---|---|
+| `No such container: isms-search` | 容器不存在或已被刪除。先用上面的 `docker run` 建立容器，或直接用下方「不經過容器」的指令建帳號。 |
+| `container ... is not running` | 容器已停止。`docker start isms-search`，或用下方「不經過容器」的指令。 |
+| `這個指令要在互動式終端機輸入密碼` | 指令漏了 `-it`。請寫成 `docker exec -it ...`。 |
+| `密碼至少 10 個字元` / `密碼請混合大小寫字母或數字` | 密碼太簡單，換一個。 |
+| `帳號只能用英數字與 . _ @ -` | 帳號不要用空白或中文。 |
+
+**不經過容器建帳號**（容器不存在或停止時也能用；帳號寫進同一個資料卷，容器啟動後立刻生效，不必重啟）：
+```
+docker run --rm -it -v isms-data:/data isms-search:latest \
+  python audit_web.py --add-user admin --role admin
+```
+`-v` 後面的資料卷名稱要和你啟動服務時用的一樣（上面範例是 `isms-data`）。
+
 ## HTTPS 與憑證
 - 預設自動產生自簽憑證（ECDSA P-256，有效 397 天，存在 `/data/tls/`）。到期前 30 天或主機名稱清單改變時，下次啟動會自動重新產生。
 - 使用公司簽發的憑證：把憑證與私鑰放進 `/data/tls/`，並設定環境變數  
