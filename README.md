@@ -14,7 +14,7 @@
 
 | 版本 | 位置 | 說明 |
 |---|---|---|
-| **v2.0**（目前，本頁說明的版本） | `main` 分支、標籤 `v2.0` | 匯入 `.md` `.txt` `.docx` `.pdf`（含 OCR）`.xlsx` `.xls`；登入、HTTPS；可開放區網 |
+| **v2.0.1**（目前，本頁說明的版本） | `main` 分支、標籤 `v2.0.1`（初版標籤 `v2.0`） | 匯入 `.md` `.txt` `.docx` `.pdf`（含 OCR）`.xlsx` `.xls`；登入、HTTPS；可開放區網 |
 | **v1.0**（原版） | [`v1-original` 分支](https://github.com/hojc/ISO-Clause-Search-Docker/tree/v1-original)、標籤 `v1.0` | 只支援 `.md` `.txt`；只限本機、HTTP、不需登入 |
 
 兩版的檢索與判定核心相同，資料卷可互通。差異、升級步驟、以及「讓 v2.0 表現得像 v1.0」的啟動方式，請看 **[VERSIONS.md](VERSIONS.md)**。
@@ -110,7 +110,7 @@ docker exec -it isms-search python audit_web.py --list-users
 
 - 第一個帳號預設為管理員；不能刪除最後一位管理員。
 - 密碼至少 10 字元，以 PBKDF2-SHA256（60 萬次）雜湊後存在 `/data/users.json`（權限 0600），不存明文。
-- 連續登入失敗 5 次鎖定 30 秒，之後每次加倍，最長 15 分鐘；登入狀態閒置 8 小時失效（`ISMS_SESSION_HOURS`）。
+- 同一帳號從同一來源連續登入失敗 8 次後鎖定 30 秒，之後每次加倍，最長 5 分鐘（鎖定期間即使密碼正確也要等）；鎖定只影響被嘗試的那個帳號。登入狀態閒置 8 小時失效（`ISMS_SESSION_HOURS`）。
 - Cookie 設為 HttpOnly、SameSite=Strict，HTTPS 下加 Secure；另有 Host / Origin 檢查、X-Frame-Options 與內容安全政策。
 - 稽核記錄在 `/data/access.log`（每行一筆 JSON）：登入成功與失敗、登出、匯入、刪除、重建索引、帳號異動，以及每次查詢的帳號與模式。**不記錄密碼與提問內容。**
 
@@ -206,8 +206,22 @@ python3 audit_web.py --require-auth                         # 即使還沒有帳
 ## 連不到 Ollama 時
 
 - 預設連線位址是 `http://host.docker.internal:11434`，可用 `-e OLLAMA_HOST_URL=http://<位址>:11434` 修改。
-- Linux 主機：加上 `--add-host=host.docker.internal:host-gateway`，並讓 Ollama 監聽 `0.0.0.0`（設定 `OLLAMA_HOST=0.0.0.0` 後重啟 Ollama）。
+- Linux 主機：加上 `--add-host=host.docker.internal:host-gateway`，並讓 Ollama 監聽 `0.0.0.0`（設定 `OLLAMA_HOST=0.0.0.0` 後重啟 Ollama）。**這會讓區網內任何人都能直接呼叫 Ollama**，請搭配防火牆，見「安全注意事項」。
 - 頁面上方的橫幅會說明缺哪個模型，以及該執行的 `ollama pull` 指令。
+
+## 安全注意事項
+
+**預設值**
+- **Docker 映像**：預設強制登入並使用 HTTPS，沒有建立帳號就沒有人能使用。埠號建議只發佈到 `127.0.0.1`。
+- **直接用 Python 執行**：預設是「只限本機、HTTP、**不需登入**」，建立帳號或加 `--require-auth` 之後才要求登入。請**不要**在沒有登入的情況下用 `--host 0.0.0.0` 對外，也不要在開放區網時把 `ISMS_REQUIRE_AUTH` 設成 `0`（等於任何人都能匯入、刪除程序書）。
+
+**需要使用者自己負責的部分**
+- **資料沒有加密**：程序書、索引、`users.json`（雜湊後的密碼）、`tls/server.key`（憑證私鑰）都以一般檔案存放。請用磁碟加密與帳號權限保護主機；備份時把 `users.json` 與 `server.key` 當成機密。
+- **Ollama 本身不需要登入**：Linux 上為了讓容器連線，把 Ollama 設成監聽 `0.0.0.0` 後，區網內任何人都能直接呼叫模型。請用防火牆只允許 Docker 網段連入。
+- **匯入的內容會成為模型的參考資料**：只有管理員能匯入，但惡意或被竄改的文件可能夾帶指示、影響判定結果（提示注入）。請只匯入可信來源的文件；PDF、Word、Excel 由 pdfium、openpyxl 等函式庫解析，來路不明的檔案請先掃毒。
+- **登入失敗鎖定的限制**：鎖定以「來源位址 + 帳號」為單位，只影響被嘗試的帳號，不會讓其他人無法登入。但經 Docker 轉送後，伺服器看到的來源位址都是 Docker 閘道（實測為 `172.17.0.1`），所以有人對某個帳號（例如 `admin`）反覆輸入錯誤密碼，該帳號會被鎖住數分鐘，真正的使用者要等鎖定結束，或由管理員重新啟動容器解除（重啟也會登出所有人）。鎖定只防暴力猜密碼，無法防止用大量不同帳號試少數常見密碼；請維持密碼長度與複雜度要求，並只讓可信的內部網路連到本服務。
+- **稽核記錄**：`access.log` 超過 5 MB 會輪替成 `access.log.1`，只保留一份舊檔；需要長期保存請自行備份。
+- **更新**：`requirements.txt` 沒有鎖定套件版本，基底映像也會更新；請定期重新建置並掃描映像。容器以非 root 使用者（uid 10001）執行。
 
 ## 已知限制
 

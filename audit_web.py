@@ -55,6 +55,7 @@ job_lock = threading.Lock()
 users = auth.UserStore(os.path.join(DATA_DIR, "users.json"))
 sessions = auth.SessionStore(float(os.environ.get("ISMS_SESSION_HOURS", "8")))
 throttle = auth.LoginThrottle()
+login_slots = threading.BoundedSemaphore(4)
 alog = auth.AccessLog(os.path.join(DATA_DIR, "access.log"))
 CFG = {"require_auth": os.environ.get("ISMS_REQUIRE_AUTH") == "1", "tls": False, "hsts": False,
        "allowed": set(LOCAL_HOSTNAMES), "allow_ip": os.environ.get("ISMS_ALLOW_IP_HOSTS") == "1"}
@@ -320,20 +321,20 @@ class Handler(BaseHTTPRequestHandler):
                                     "no_users": True})
         username = str(data.get("username", "")).strip()
         password = str(data.get("password", ""))
-        k_user, k_ip = f"u|{ip}|{username.lower()[:64]}", f"ip|{ip}"
-        wait = max(throttle.remaining(k_user), throttle.remaining(k_ip))
+        k_user = f"u|{ip}|{username.lower()[:64]}"          # 只鎖「來源位址 + 帳號」,不影響其他帳號
+        wait = throttle.remaining(k_user)
         if wait:
-            return self._send(429, {"error": f"登入失敗次數過多,請 {wait} 秒後再試", "retry": wait},
+            return self._send(429, {"error": f"此帳號登入失敗次數過多,請 {wait} 秒後再試", "retry": wait},
                               headers={"Retry-After": str(wait)})
         u = users.get(username) if len(username) <= 64 and len(password) <= 256 else None
-        if u:
-            ok = auth.verify_password(password, u["hash"])
-        else:
-            auth.burn_time(password[:256])
-            ok = False
+        with login_slots:                                    # 同時最多 4 個密碼雜湊運算,避免大量嘗試拖垮 CPU
+            if u:
+                ok = auth.verify_password(password, u["hash"])
+            else:
+                auth.burn_time(password[:256])
+                ok = False
         if not ok:
             throttle.fail(k_user)
-            throttle.fail(k_ip, free=20)
             audit("login_fail", username[:64], ip)
             return self._send(401, {"error": "帳號或密碼錯誤"})
         throttle.ok(k_user)

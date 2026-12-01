@@ -187,9 +187,11 @@ class SessionStore:
 
 
 class LoginThrottle:
-    """連續登入失敗後鎖定一段時間 (30 秒起跳,每次加倍,最長 15 分鐘);閒置 15 分鐘後歸零。"""
+    """連續登入失敗後鎖定一段時間 (第 8 次失敗起鎖 30 秒,之後每次加倍,最長 5 分鐘);閒置超過上限時間後歸零。
+    鎖定的單位是「來源位址 + 帳號」,不是整個來源位址:在 Docker 轉送下所有人的來源位址都相同,
+    以整個位址鎖定會讓一個人亂試就鎖住所有人。"""
 
-    def __init__(self, free=5, base=30, cap=900):
+    def __init__(self, free=8, base=30, cap=300):
         self.free, self.base, self.cap = free, base, cap
         self._d = {}
         self._lock = threading.Lock()
