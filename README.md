@@ -8,6 +8,17 @@
 
 <img width="1467" height="706" alt="image" src="https://github.com/user-attachments/assets/072eedda-b146-421a-bc29-3c818d89a5f7" />
 
+## 版本
+
+本倉庫保留兩個版本：
+
+| 版本 | 位置 | 說明 |
+|---|---|---|
+| **v2.0**（目前，本頁說明的版本） | `main` 分支、標籤 `v2.0` | 匯入 `.md` `.txt` `.docx` `.pdf`（含 OCR）`.xlsx` `.xls`；登入、HTTPS；可開放區網 |
+| **v1.0**（原版） | [`v1-original` 分支](https://github.com/hojc/ISO-Clause-Search-Docker/tree/v1-original)、標籤 `v1.0` | 只支援 `.md` `.txt`；只限本機、HTTP、不需登入 |
+
+兩版的檢索與判定核心相同，資料卷可互通。差異、升級步驟、以及「讓 v2.0 表現得像 v1.0」的啟動方式，請看 **[VERSIONS.md](VERSIONS.md)**。
+
 ## 功能
 
 - **反向檢索**：輸入主題或條號（例如「政策多久要檢討一次」「4.7.1」「A.8.2」），列出對應條文原文、條款編號與章節路徑。
