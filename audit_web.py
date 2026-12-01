@@ -188,8 +188,8 @@ class Handler(BaseHTTPRequestHandler):
         accepted, rejected, total = {}, [], 0
         for f in files:
             name = os.path.basename(str(f.get("filename", "")).replace("\\", "/"))
-            if not name.lower().endswith((".md", ".txt")):
-                rejected.append({"name": name or "(無檔名)", "ok": False, "msg": "略過:只支援 .md / .txt"})
+            if not name.lower().endswith(core.SUPPORTED_EXTS):
+                rejected.append({"name": name or "(無檔名)", "ok": False, "msg": "略過:只支援 .md / .txt / .docx(舊版 .doc 請先另存為 .docx)"})
                 continue
             try:
                 raw = base64.b64decode(f.get("content", ""), validate=True)

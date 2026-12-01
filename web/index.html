@@ -89,11 +89,11 @@ dialog select{width:100%}
 <header>
   <h1>🛡️ ISMS 程序書條文檢索與合規查核</h1>
   <span id="olChip" class="chip">偵測中…</span><label>模型</label><select id="model"></select>
-  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
-  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt">📁 匯入資料夾</button>
+  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
+  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx">📁 匯入資料夾</button>
   <button class="btn ghost" id="bDelete">🗑 刪除</button>
   <button class="btn ghost" id="bReindex">⚙ 重建索引</button>
-  <input type="file" id="file" accept=".md,.txt" multiple hidden>
+  <input type="file" id="file" accept=".md,.txt,.docx" multiple hidden>
   <input type="file" id="dir" webkitdirectory multiple hidden>
 </header>
 
@@ -136,7 +136,7 @@ dialog select{width:100%}
 
 <footer><span id="stat">系統就緒。</span><span id="docs"></span></footer>
 <div id="toast"></div>
-<div id="drop" hidden>📥 放開以匯入程序書（.md / .txt，可多個）</div>
+<div id="drop" hidden>📥 放開以匯入程序書（.md / .txt / .docx，可多個）</div>
 
 <dialog id="dlgDel">
   <h3>刪除程序書</h3>
@@ -373,12 +373,12 @@ $('#bReindex').onclick=()=>{ if(confirm('將清除並重新建立全部索引，
 function b64(buf){ let bin=''; for(let i=0;i<buf.length;i+=0x8000) bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000)); return btoa(bin); }
 async function importFiles(fileList){
   const all=[...fileList]; if(!all.length) return;
-  const ok=all.filter(f=>/\.(md|txt)$/i.test(f.name)); const skipped=all.length-ok.length;
-  if(!ok.length){ toast('⚠️ 沒有 .md / .txt 檔案'); return; }
+  const ok=all.filter(f=>/\.(md|txt|docx)$/i.test(f.name)); const skipped=all.length-ok.length;
+  if(!ok.length){ toast('⚠️ 沒有 .md / .txt / .docx 檔案'); return; }
   const total=ok.reduce((n,f)=>n+f.size,0);
   if(total>40*1024*1024){ toast('⚠️ 一次最多 40 MB，請分批匯入'); return; }
   const files=[]; for(const f of ok) files.push({filename:f.name, content:b64(new Uint8Array(await f.arrayBuffer()))});
-  const j=await startJob('/api/import',{files}, `📥 匯入 ${ok.length} 份程序書${skipped?`（略過 ${skipped} 個非 .md/.txt 檔）`:''}`);
+  const j=await startJob('/api/import',{files}, `📥 匯入 ${ok.length} 份程序書${skipped?`（略過 ${skipped} 個非 .md/.txt/.docx 檔）`:''}`);
   return j;
 }
 $('#bImport').onclick=()=>$('#file').click();

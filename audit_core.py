@@ -227,8 +227,229 @@ def split_doc(doc):
     return "", doc.strip()
 
 
+# ---------- Word (.docx) 讀取:只用標準函式庫,不需額外套件 ----------
+import zipfile
+import xml.etree.ElementTree as ET
+
+SUPPORTED_EXTS = (".md", ".txt", ".docx")
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_DOCX_XML_LIMIT = 60 * 1024 * 1024      # 解壓後單一 XML 上限,防止壓縮炸彈
+
+
+def _wattr(el, name, default=None):
+    return el.get(_W + name, default) if el is not None else default
+
+
+def _to_roman(n):
+    out = ""
+    for v, s in ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+                 (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+        while n >= v:
+            out += s
+            n -= v
+    return out
+
+
+def _fmt_num(n, fmt):
+    if fmt == "decimalZero":
+        return f"{n:02d}"
+    if fmt in ("lowerLetter", "upperLetter"):
+        s = chr(ord("a") + (n - 1) % 26)
+        return s.upper() if fmt == "upperLetter" else s
+    if fmt in ("lowerRoman", "upperRoman"):
+        s = _to_roman(n)
+        return s if fmt == "upperRoman" else s.lower()
+    if fmt in ("ideographTraditional", "taiwaneseCounting", "chineseCounting", "chineseCountingThousand",
+               "ideographLegalTraditional"):
+        digits = "零一二三四五六七八九"
+        if n < 10:
+            return digits[n]
+        if n < 20:
+            return "十" + (digits[n % 10] if n % 10 else "")
+        if n < 100:
+            return digits[n // 10] + "十" + (digits[n % 10] if n % 10 else "")
+    return str(n)
+
+
+class _DocxNumbering:
+    """還原 Word 自動編號 (4.7.1 這類條號在檔案裡只是編號設定,文字本身不含數字)。"""
+
+    def __init__(self, num_xml, style_numpr):
+        self.abstract = {}      # abstractNumId -> {ilvl: {"start","fmt","text","pstyle"}}
+        self.num_map = {}       # numId -> abstractNumId
+        self.num_override = {}  # (numId, ilvl) -> startOverride
+        self.counters = {}      # abstractNumId -> [每層目前編號]
+        self.style_numpr = style_numpr
+        if num_xml is None:
+            return
+        for an in num_xml.iter(_W + "abstractNum"):
+            levels = {}
+            for lvl in an.findall(_W + "lvl"):
+                il = int(_wattr(lvl, "ilvl", "0"))
+                levels[il] = {
+                    "start": int(_wattr(lvl.find(_W + "start"), "val", "1")),
+                    "fmt": _wattr(lvl.find(_W + "numFmt"), "val", "decimal"),
+                    "text": _wattr(lvl.find(_W + "lvlText"), "val", ""),
+                    "pstyle": _wattr(lvl.find(_W + "pStyle"), "val"),
+                }
+            self.abstract[_wattr(an, "abstractNumId")] = levels
+        for num in num_xml.iter(_W + "num"):
+            nid = _wattr(num, "numId")
+            self.num_map[nid] = _wattr(num.find(_W + "abstractNumId"), "val")
+            for ov in num.findall(_W + "lvlOverride"):
+                so = ov.find(_W + "startOverride")
+                if so is not None:
+                    self.num_override[(nid, int(_wattr(ov, "ilvl", "0")))] = int(_wattr(so, "val", "1"))
+
+    def label(self, num_id, ilvl, style_id=None):
+        """回傳這一段的編號文字 (如 '4.7.1');沒有編號回傳 ''。"""
+        if num_id in (None, "0") or num_id not in self.num_map:
+            return ""
+        aid = self.num_map[num_id]
+        levels = self.abstract.get(aid)
+        if not levels:
+            return ""
+        if ilvl is None:                         # 由樣式帶入編號時,層級由 numbering 內的 pStyle 對應
+            ilvl = next((i for i, l in levels.items() if l["pstyle"] and l["pstyle"] == style_id), 0)
+        if ilvl not in levels:
+            return ""
+        cnt = self.counters.setdefault(aid, {})
+        start = self.num_override.get((num_id, ilvl), levels[ilvl]["start"])
+        cnt[ilvl] = (cnt[ilvl] + 1) if ilvl in cnt else start
+        for deeper in [k for k in cnt if k > ilvl]:
+            del cnt[deeper]
+        lv = levels[ilvl]
+        if lv["fmt"] == "bullet":
+            return "•"
+        text = lv["text"] or f"%{ilvl + 1}."
+
+        def sub(m):
+            k = int(m.group(1)) - 1
+            fmt = levels.get(k, {}).get("fmt", "decimal")
+            val = cnt.get(k)
+            if val is None:
+                val = levels.get(k, {}).get("start", 1)
+            return _fmt_num(val, fmt)
+        return re.sub(r"%(\d)", sub, text)
+
+
+def _para_text(p):
+    parts = []
+    for el in p.iter():
+        if el.tag == _W + "t":
+            parts.append(el.text or "")
+        elif el.tag == _W + "tab":
+            parts.append(" ")
+        elif el.tag in (_W + "br", _W + "cr"):
+            # 分頁/分欄符號當空白;一般換行 (Shift+Enter) 保留成換行,讓同段內的多個條號仍能被切開
+            parts.append(" " if _wattr(el, "type") in ("page", "column") else "\n")
+        elif el.tag == _W + "noBreakHyphen":
+            parts.append("-")
+    return "".join(parts)
+
+
+def docx_to_text(path):
+    """把 .docx 轉成與 .md 程序書相同結構的純文字:自動編號還原成條號、表格轉成『欄 | 欄』、略過目錄與頁首頁尾。"""
+    try:
+        zf = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise ValueError("不是有效的 .docx 檔 (若是舊版 .doc,請在 Word 另存為 .docx 後再匯入)")
+    with zf:
+        def load(name):
+            try:
+                info = zf.getinfo(name)
+            except KeyError:
+                return None
+            if info.file_size > _DOCX_XML_LIMIT:
+                raise ValueError(f"{name} 過大,拒絕處理")
+            return ET.fromstring(zf.read(name))
+        doc = load("word/document.xml")
+        if doc is None:
+            raise ValueError("找不到 word/document.xml,這不是 Word 文件")
+        styles = load("word/styles.xml")
+        numbering = load("word/numbering.xml")
+
+    style_name, style_numpr, style_based = {}, {}, {}
+    if styles is not None:
+        for st in styles.iter(_W + "style"):
+            sid = _wattr(st, "styleId")
+            style_name[sid] = (_wattr(st.find(_W + "name"), "val", "") or "").lower()
+            style_based[sid] = _wattr(st.find(_W + "basedOn"), "val")
+            npr = st.find(_W + "pPr/" + _W + "numPr")
+            if npr is not None:
+                ni = npr.find(_W + "numId")
+                il = npr.find(_W + "ilvl")
+                style_numpr[sid] = (_wattr(ni, "val"), int(_wattr(il, "val")) if il is not None else None)
+
+    def resolve_style_numpr(sid):
+        seen = set()
+        while sid and sid not in seen:
+            if sid in style_numpr:
+                return style_numpr[sid]
+            seen.add(sid)
+            sid = style_based.get(sid)
+        return None
+
+    def is_toc(sid):
+        return style_name.get(sid, "").startswith(("toc", "table of contents", "目錄"))
+
+    num = _DocxNumbering(numbering, style_numpr)
+    lines = []
+
+    def handle_p(p):
+        ppr = p.find(_W + "pPr")
+        sid = _wattr(ppr.find(_W + "pStyle"), "val") if ppr is not None and ppr.find(_W + "pStyle") is not None else None
+        if is_toc(sid):
+            return None
+        text = _para_text(p).replace("\u00a0", " ").strip()
+        if not text:
+            return None
+        num_id = ilvl = None
+        npr = ppr.find(_W + "numPr") if ppr is not None else None
+        if npr is not None:
+            ni, il = npr.find(_W + "numId"), npr.find(_W + "ilvl")
+            num_id = _wattr(ni, "val")
+            ilvl = int(_wattr(il, "val")) if il is not None else None
+            if num_id is not None and ilvl is None:
+                ilvl = 0
+        else:
+            inherited = resolve_style_numpr(sid)
+            if inherited:
+                num_id, ilvl = inherited
+        label = num.label(num_id, ilvl, sid) if num_id is not None else ""
+        if label == "•":
+            return "• " + text
+        return f"{label.strip()} {text}" if label else text
+
+    def walk(parent):
+        for child in parent:
+            tag = child.tag
+            if tag == _W + "p":
+                t = handle_p(child)
+                if t:
+                    lines.append(t)
+            elif tag == _W + "tbl":
+                for tr in child.iter(_W + "tr"):
+                    cells = []
+                    for tc in tr.findall(_W + "tc"):
+                        ct = " ".join(x for x in (_para_text(p).strip() for p in tc.iter(_W + "p")) if x)
+                        cells.append(ct)
+                    row = " | ".join(c for c in cells if c)
+                    if row:
+                        lines.append(row)
+            elif tag in (_W + "sdt", _W + "sdtContent", _W + "customXml", _W + "ins"):
+                walk(child)
+    body = doc.find(_W + "body")
+    walk(body if body is not None else doc)
+    return "\n".join(lines)
+
+
 def read_text_file(path):
-    """依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
+    """依副檔名讀取:.docx 轉文字;其餘依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
+    if path.lower().endswith(".docx"):
+        return docx_to_text(path)
+    if path.lower().endswith(".doc"):
+        raise ValueError("不支援舊版 .doc,請在 Word 另存為 .docx 後再匯入")
     for enc in ("utf-8-sig", "cp950"):
         try:
             with open(path, 'r', encoding=enc) as f:
@@ -357,14 +578,14 @@ class AuditComplianceSystem:
     def list_docs(self):
         if not os.path.isdir(DOCS_DIR):
             return []
-        return sorted(f for f in os.listdir(DOCS_DIR) if f.lower().endswith(('.txt', '.md')))
+        return sorted(f for f in os.listdir(DOCS_DIR) if f.lower().endswith(SUPPORTED_EXTS) and not f.startswith(('~$', '.')))
 
     def _chunk_and_format(self, text, filename):
         """優先用條款階層切塊;文件沒有條號結構時退回 v10 的切法。"""
         nodes = parse_clauses(preprocess_md(text))
         if not nodes:
             return self._chunk_legacy(text, filename)
-        stem = re.sub(r'\.(txt|md)$', '', filename, flags=re.IGNORECASE)
+        stem = re.sub(r'\.(txt|md|docx)$', '', filename, flags=re.IGNORECASE)
         code_m = DOC_CODE_RE.search(filename)
         if code_m:
             doc_code = code_m.group(0).upper()
@@ -394,7 +615,7 @@ class AuditComplianceSystem:
         return out
 
     def _chunk_legacy(self, text, filename):
-        stem = re.sub(r'\.(txt|md)$', '', filename, flags=re.IGNORECASE)
+        stem = re.sub(r'\.(txt|md|docx)$', '', filename, flags=re.IGNORECASE)
         code_m = DOC_CODE_RE.search(filename)
         if code_m:
             doc_code = code_m.group(0).upper()
@@ -481,9 +702,21 @@ class AuditComplianceSystem:
             self.collection.delete(where={"source_file": filename})
             n = self._index_file(filename, content)
             self._invalidate()
+        # 同一文件編號若已有別的檔案 (例如舊版 .md 與新版 .docx),兩份都會被檢索,提醒使用者
+        dup = ""
+        m = DOC_CODE_RE.search(filename)
+        if m:
+            code = m.group(0).upper()
+            others = []
+            for f in self.list_docs():
+                fm = DOC_CODE_RE.search(f)
+                if f != filename and fm and fm.group(0).upper() == code:
+                    others.append(f)
+            if others:
+                dup = f"\n　⚠️ 已有相同文件編號的檔案:{'、'.join(others)}。兩份都會被檢索;若是新版取代舊版,請刪除舊檔。"
         if n:
-            return f"✅ 成功匯入並建立索引:{filename} ({n} 個區塊)"
-        return f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}"
+            return f"✅ 成功匯入並建立索引:{filename} ({n} 個區塊){dup}"
+        return f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}(Word 檔請確認條文有編號,例如 1. 目的、4.7.1)"
 
     def delete_document(self, filename):
         try:
