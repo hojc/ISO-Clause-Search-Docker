@@ -1,12 +1,18 @@
 # ISO Clause Search Docker
 
-提醒：標準程序書禁止上傳雲端AI！ISO Standard DO NOT UPLOAD the Cloud AI！
+提醒：標準程序書禁止上傳雲端AI！
+BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 
-在自己的電腦上，用本機 Ollama（llama3.1 與 bge-m3）檢索 ISMS 程序書條文，並判定稽核情境是否合規的網頁服務。以 Docker 打包，程序書與索引都留在本機，不會上傳到網路。
+在自己的電腦上，用本機 Ollama（llama3.1 與 bge-m3）檢索 ISMS 程序書條文，
+並判定稽核情境是否合規的網頁服務。
+以 Docker 封裝，
+程序書文檔與向量索引都留在本機端，
+不上傳到網際網路。
 
 > 本專案只含程式，**不含任何程序書內容與模型**。請自行匯入你的文件，並自行安裝 Ollama 與模型。
 
-<img width="1467" height="706" alt="image" src="https://github.com/user-attachments/assets/072eedda-b146-421a-bc29-3c818d89a5f7" />
+<img width="1468" height="802" alt="image" src="https://github.com/user-attachments/assets/02f6d303-e483-4e27-a266-fef252c984ae" />
+
 
 ## 版本
 
