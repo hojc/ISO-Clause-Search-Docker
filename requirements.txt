@@ -1,3 +1,5 @@
 requests
 chromadb
 cryptography
+pypdfium2
+pillow

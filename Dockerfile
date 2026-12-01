@@ -11,6 +11,11 @@ ENV PYTHONUNBUFFERED=1 \
     ISMS_HTTPS=1 \
     ISMS_REQUIRE_AUTH=1
 
+# OCR:掃描版 PDF 需要 Tesseract 與繁體中文語言包
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-tra \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt

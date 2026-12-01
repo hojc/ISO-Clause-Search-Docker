@@ -27,6 +27,7 @@ import math
 import json
 import time
 import shutil
+import tempfile
 import threading
 
 import requests
@@ -231,7 +232,7 @@ def split_doc(doc):
 import zipfile
 import xml.etree.ElementTree as ET
 
-SUPPORTED_EXTS = (".md", ".txt", ".docx")
+SUPPORTED_EXTS = (".md", ".txt", ".docx", ".pdf")
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _DOCX_XML_LIMIT = 60 * 1024 * 1024      # 解壓後單一 XML 上限,防止壓縮炸彈
 
@@ -444,9 +445,200 @@ def docx_to_text(path):
     return "\n".join(lines)
 
 
-def read_text_file(path):
-    """依副檔名讀取:.docx 轉文字;其餘依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
-    if path.lower().endswith(".docx"):
+# ---------- PDF 讀取:先讀文字層,沒有文字的頁面 (掃描檔) 才轉圖做 OCR ----------
+import collections
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
+OCR_LANG = os.environ.get("ISMS_OCR_LANG", "chi_tra+eng")
+OCR_DPI = int(os.environ.get("ISMS_OCR_DPI", "300"))
+OCR_MAX_PAGES = int(os.environ.get("ISMS_OCR_MAX_PAGES", "150"))
+MIN_PAGE_CHARS = 20             # 一頁文字層少於這個字數,視為掃描影像頁
+_CJK = r'\u3000-\u303f\u3400-\u9fff\uff00-\uffef'
+_PAGE_NO_RE = re.compile(
+    r'^\s*(?:[-–—]\s*)?\d{1,4}(?:\s*/\s*\d{1,4})?(?:\s*[-–—])?\s*$'
+    r'|^\s*第\s*\d+\s*頁(?:\s*[，,]?\s*共\s*\d+\s*頁)?\s*$|^\s*page\s*\d+(?:\s*(?:of|/)\s*\d+)?\s*$', re.IGNORECASE)
+_tess_state = {}
+
+
+def _tesseract_status():
+    """回傳 (可用?, 說明)。結果快取,避免每頁都查。"""
+    if "v" in _tess_state:
+        return _tess_state["v"]
+    exe = os.environ.get("ISMS_TESSERACT") or shutil.which("tesseract")
+    if not exe:
+        v = (False, "找不到 Tesseract OCR 程式")
+    else:
+        try:
+            out = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, timeout=20)
+            have = set((out.stdout + out.stderr).split())
+            miss = [l for l in OCR_LANG.split("+") if l not in have]
+            v = (False, f"Tesseract 缺少語言包:{'、'.join(miss)}") if miss else (True, exe)
+        except Exception as e:
+            v = (False, f"Tesseract 無法執行:{e}")
+    _tess_state["v"] = v
+    return v
+
+
+def _normalize_cjk_line(line):
+    """OCR/PDF 常見排版問題:中文字之間的空白、中文旁邊的半形標點。"""
+    line = re.sub(rf'(?<=[{_CJK}])[ \t]+(?=[{_CJK}])', '', line)
+    line = re.sub(rf'(?<=[{_CJK}])[ \t]*,', '，', line)
+    line = re.sub(rf'(?<=[{_CJK}])[ \t]*;', '；', line)
+    line = re.sub(rf'(?<=[{_CJK}])[ \t]*:(?!\d)', '：', line)
+    line = re.sub(rf'(?<=[{_CJK}])[ \t]*\(', '（', line)
+    line = re.sub(rf'\)(?=[{_CJK}]|$)', '）', line)
+    return line.strip()
+
+
+def strip_page_noise(pages):
+    """pages: 每頁的行清單。移除每頁重複的頁首頁尾 (公司標誌、機密聲明、文件名稱列) 與單獨的頁碼。
+    條號開頭的行不會被當成雜訊。"""
+    pages = [[ln.strip() for ln in p if ln.strip()] for p in pages]
+    n = len(pages)
+    key = lambda s: re.sub(r'\d+', '#', re.sub(r'\s+', '', s))[:8]
+    noisy = set()
+    if n >= 3:
+        cnt = collections.Counter()
+        for p in pages:
+            cnt.update({key(ln) for ln in p[:4] + p[-4:] if not NUM_RE.match(ln)})
+        need = max(2, -(-n * 6 // 10))
+        noisy = {k for k, c in cnt.items() if c >= need and len(k) >= 3}
+    out = []
+    for p in pages:
+        keep = []
+        for i, ln in enumerate(p):
+            edge = i < 4 or i >= len(p) - 4
+            if edge and not NUM_RE.match(ln) and key(ln) in noisy:
+                continue
+            if (i < 2 or i >= len(p) - 2) and _PAGE_NO_RE.match(ln):
+                continue
+            keep.append(ln)
+        out.append(keep)
+    return out
+
+
+def pdf_to_text(path, info=None):
+    """讀 PDF:有文字層就直接用;整頁沒有文字 (掃描檔、文字轉成向量圖) 的頁面,轉成 300 dpi 圖片後以 Tesseract 辨識。
+    info 會被填入 pages / ocr_pages,並可帶 info["progress"] 回報進度的函式。"""
+    info = info if info is not None else {}
+    progress = info.get("progress") or (lambda s: None)
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise ValueError("缺少 pypdfium2 套件,無法讀取 PDF (pip install pypdfium2 pillow)")
+    try:
+        pdf = pdfium.PdfDocument(path)
+    except pdfium.PdfiumError as e:
+        if "password" in str(e).lower():
+            raise ValueError("PDF 有密碼保護,請先解除後再匯入")
+        raise ValueError(f"無法開啟 PDF:{e}")
+    try:
+        n = len(pdf)
+        if n == 0:
+            raise ValueError("PDF 沒有任何頁面")
+        texts = [None] * n
+        need_ocr = []
+        for i in range(n):
+            page = pdf[i]
+            tp = page.get_textpage()
+            try:
+                t = tp.get_text_range()
+            finally:
+                tp.close()
+            if len(re.sub(r'\s', '', t)) < MIN_PAGE_CHARS:
+                need_ocr.append(i)
+            else:
+                texts[i] = t
+        info.update(pages=n, ocr_pages=len(need_ocr))
+        if need_ocr:
+            ok, why = _tesseract_status()
+            if not ok:
+                raise ValueError(
+                    f"這份 PDF 有 {len(need_ocr)} 頁沒有文字層 (掃描檔),需要 OCR 才能讀取,但{why}。"
+                    "Docker 版已內建 OCR;自行執行請安裝 Tesseract 與繁體中文語言包 (chi_tra),"
+                    "或改匯入 .docx / .md。")
+            if len(need_ocr) > OCR_MAX_PAGES:
+                raise ValueError(f"掃描頁數 {len(need_ocr)} 超過上限 {OCR_MAX_PAGES} (可用 ISMS_OCR_MAX_PAGES 調整)")
+            with tempfile.TemporaryDirectory(prefix="isms_ocr_") as tmp:
+                files = []
+                for k, i in enumerate(need_ocr):             # pdfium 不是執行緒安全,轉圖循序進行
+                    progress(f"轉圖 {k + 1}/{len(need_ocr)}")
+                    scale = OCR_DPI / 72.0
+                    w, h = pdf[i].get_size()
+                    if w * h * scale * scale > 60_000_000:        # 避免超大頁面吃光記憶體
+                        scale = (60_000_000 / (w * h)) ** 0.5
+                    img = pdf[i].render(scale=scale).to_pil().convert("L")
+                    p = os.path.join(tmp, f"p{i}.png")
+                    img.save(p)
+                    files.append((i, p))
+                exe = _tesseract_status()[1]
+                env = dict(os.environ, OMP_THREAD_LIMIT="1")
+                done = {"n": 0}
+
+                def ocr(item):
+                    i, p = item
+                    r = subprocess.run([exe, p, "stdout", "-l", OCR_LANG, "--psm", "6"], env=env,
+                                       capture_output=True, text=True, timeout=240)
+                    if r.returncode != 0:
+                        raise ValueError(f"第 {i + 1} 頁 OCR 失敗:{r.stderr.strip()[:120]}")
+                    done["n"] += 1
+                    progress(f"OCR 辨識 {done['n']}/{len(files)} 頁")
+                    return i, r.stdout
+                workers = max(1, min(4, os.cpu_count() or 1))
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for i, t in ex.map(ocr, files):
+                        texts[i] = t
+    finally:
+        pdf.close()
+    pages = [[_normalize_cjk_line(ln) for ln in (t or "").replace("\r", "\n").split("\n")] for t in texts]
+    pages = strip_page_noise(pages)
+    text = "\n".join("\n".join(p) for p in pages)
+    if len(re.sub(r'\s', '', text)) < 30:
+        raise ValueError("PDF 讀不到有效文字")
+    return text
+
+
+def _file_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pdf_cache_path(path):
+    return os.path.join(DOCS_DIR, ".textcache", _file_sha256(path)[:32] + ".json")
+
+
+def read_pdf_cached(path, info=None):
+    """OCR 很慢,所以辨識結果依檔案內容的雜湊值快取;重建索引時不必重跑。"""
+    info = info if info is not None else {}
+    cp = _pdf_cache_path(path)
+    try:
+        with open(cp, "r", encoding="utf-8") as f:
+            c = json.load(f)
+        info.update(pages=c.get("pages", 0), ocr_pages=c.get("ocr_pages", 0), cached=True)
+        return c["text"]
+    except Exception:
+        pass
+    text = pdf_to_text(path, info)
+    try:
+        os.makedirs(os.path.dirname(cp), exist_ok=True)
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump({"text": text, "pages": info.get("pages", 0), "ocr_pages": info.get("ocr_pages", 0)}, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return text
+
+
+def read_text_file(path, info=None):
+    """依副檔名讀取:.pdf 讀文字層或 OCR;.docx 轉文字;其餘依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
+    low = path.lower()
+    if low.endswith(".pdf"):
+        return read_pdf_cached(path, info)
+    if low.endswith(".docx"):
         return docx_to_text(path)
     if path.lower().endswith(".doc"):
         raise ValueError("不支援舊版 .doc,請在 Word 另存為 .docx 後再匯入")
@@ -585,7 +777,7 @@ class AuditComplianceSystem:
         nodes = parse_clauses(preprocess_md(text))
         if not nodes:
             return self._chunk_legacy(text, filename)
-        stem = re.sub(r'\.(txt|md|docx)$', '', filename, flags=re.IGNORECASE)
+        stem = re.sub(r'\.(txt|md|docx|pdf)$', '', filename, flags=re.IGNORECASE)
         code_m = DOC_CODE_RE.search(filename)
         if code_m:
             doc_code = code_m.group(0).upper()
@@ -615,7 +807,7 @@ class AuditComplianceSystem:
         return out
 
     def _chunk_legacy(self, text, filename):
-        stem = re.sub(r'\.(txt|md|docx)$', '', filename, flags=re.IGNORECASE)
+        stem = re.sub(r'\.(txt|md|docx|pdf)$', '', filename, flags=re.IGNORECASE)
         code_m = DOC_CODE_RE.search(filename)
         if code_m:
             doc_code = code_m.group(0).upper()
@@ -690,13 +882,14 @@ class AuditComplianceSystem:
             msg += "\n⚠️ 失敗:" + "；".join(failed)
         return msg
 
-    def add_or_update_document(self, file_path):
+    def add_or_update_document(self, file_path, progress=None):
         if not os.path.exists(file_path):
             return "錯誤:找不到檔案。"
         filename = os.path.basename(file_path)
         dest = os.path.join(DOCS_DIR, filename)
+        info = {"progress": progress}
         with self._lock:
-            content = read_text_file(file_path)           # 先讀,再動檔案 (修正同路徑會被先刪的問題)
+            content = read_text_file(file_path, info)     # 先讀,再動檔案 (修正同路徑會被先刪的問題)
             if os.path.abspath(file_path) != os.path.abspath(dest):
                 shutil.copy2(file_path, dest)
             self.collection.delete(where={"source_file": filename})
@@ -714,9 +907,14 @@ class AuditComplianceSystem:
                     others.append(f)
             if others:
                 dup = f"\n　⚠️ 已有相同文件編號的檔案:{'、'.join(others)}。兩份都會被檢索;若是新版取代舊版,請刪除舊檔。"
+        ocr = ""
+        if info.get("ocr_pages"):
+            ocr = (f"\n　⚠️ 此 PDF 有 {info['ocr_pages']} / {info.get('pages', '?')} 頁是掃描影像,已用 OCR 辨識,"
+                   "可能有錯字或條號誤判,請抽查條文;重要文件建議改匯入 .docx 或 .md。")
         if n:
-            return f"✅ 成功匯入並建立索引:{filename} ({n} 個區塊){dup}"
-        return f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}(Word 檔請確認條文有編號,例如 1. 目的、4.7.1)"
+            return f"✅ 成功匯入並建立索引:{filename} ({n} 個區塊){dup}{ocr}"
+        return (f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}(請確認條文有編號,例如 1. 目的、4.7.1)"
+                f"{ocr}")
 
     def delete_document(self, filename):
         try:
@@ -724,6 +922,11 @@ class AuditComplianceSystem:
                 self.collection.delete(where={"source_file": filename})
                 path = os.path.join(DOCS_DIR, filename)
                 if os.path.exists(path):
+                    if filename.lower().endswith(".pdf"):
+                        try:
+                            os.remove(_pdf_cache_path(path))          # 一併清掉 OCR 快取
+                        except OSError:
+                            pass
                     os.remove(path)
                 self._invalidate()
             return f"🗑️ 已成功刪除檔案及其索引:{filename}"

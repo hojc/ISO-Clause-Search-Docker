@@ -109,7 +109,10 @@ docker run -d --name isms-search --restart unless-stopped \
 
 ## 使用
 1. 頁面右上角的「Ollama 已連線 · N 個模型」會每 8 秒重新偵測；新下載或移除模型後，模型下拉選單會自動更新。
-2. 按「📥 匯入檔案」可一次選多個 `.md` / `.txt` / `.docx`；「📁 匯入資料夾」匯入整個資料夾；也可直接把檔案或資料夾拖進視窗。一次最多 40 MB，單檔 20 MB。
+2. 按「📥 匯入檔案」可一次選多個 `.md` / `.txt` / `.docx` / `.pdf`；「📁 匯入資料夾」匯入整個資料夾；也可直接把檔案或資料夾拖進視窗。單檔上限 50 MB，檔案多時網頁會自動分批送出（每批約 40 MB），進度對話框會顯示批次與每個檔案的處理狀況。
+   - **PDF**：有文字層的 PDF 直接讀取文字，會自動去掉每頁重複的頁首頁尾與頁碼。**沒有文字層的 PDF（掃描檔，或文字被轉成向量圖的 PDF）會自動做 OCR**：每頁轉成 300 dpi 圖片，用 Tesseract 繁體中文辨識。Docker 映像已內建 Tesseract 與繁中語言包。
+   - **OCR 的限制**：辨識結果可能有錯字（例如「矯正」被讀成「短正」）或偶爾多出雜訊行，條號也可能誤判。匯入結果會註明「已用 OCR 辨識」，請抽查條文。對外稽核引用時請以原文為準；若有原始 Word 或 Markdown，優先匯入那個版本。
+   - OCR 約每頁 1～2 秒（4 頁平行）；結果依檔案內容快取，重建索引時不會重做。最多 150 頁（`ISMS_OCR_MAX_PAGES` 可調）。有密碼保護的 PDF 要先解除。
    - Word 檔只支援 `.docx`（舊版 `.doc` 請在 Word 另存為 `.docx`）。Word 的自動編號（如 4.7.1）會還原成條號，表格轉成「欄 | 欄」，目錄、頁首頁尾與修訂刪除的文字會略過。
    - 條文必須有編號（如 `1. 目的`、`4.7.1`），否則無法依條款切塊。
    - 同一文件編號若匯入多個版本（例如舊版 .md 與新版 .docx），兩份都會被檢索，匯入結果會提醒你刪除舊檔。
@@ -148,3 +151,8 @@ python3 audit_web.py --https --cert 公司.crt --key 公司.key  # 使用公司�
 python3 audit_web.py --require-auth                         # 即使還沒有帳號也不開放使用
 ```
 資料 (users.json、tls/、access.log) 存在 `AUDIT_BASE_DIR`，沒設定時是程式所在資料夾。
+
+**匯入掃描版 PDF 需要另外安裝 Tesseract 與繁體中文語言包**（Docker 版已內建，有文字層的 PDF 與其他格式不需要）：
+- Mac：`brew install tesseract`，再把 [chi_tra.traineddata](https://github.com/tesseract-ocr/tessdata_fast/raw/main/chi_tra.traineddata) 放進 `$(brew --prefix)/share/tessdata/`（或安裝 `tesseract-lang`，體積較大）。
+- Windows：用 [UB Mannheim 的安裝程式](https://github.com/UB-Mannheim/tesseract/wiki)，安裝時勾選 Chinese (Traditional)，並把安裝資料夾加入 PATH（或設定 `ISMS_TESSERACT` 為 tesseract.exe 的完整路徑）。
+- 可用環境變數調整：`ISMS_OCR_LANG`（預設 `chi_tra+eng`）、`ISMS_OCR_DPI`（預設 300）、`ISMS_OCR_MAX_PAGES`（預設 150）、`ISMS_TESSERACT`。

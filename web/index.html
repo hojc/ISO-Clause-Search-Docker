@@ -74,7 +74,7 @@ footer{background:var(--head);color:#94a3b8;font-size:12px;padding:6px 24px;disp
 #drop{position:fixed;inset:0;background:rgba(37,99,235,.88);color:#fff;font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;z-index:50}
 #drop[hidden]{display:none}
 .rlist{max-height:240px;overflow:auto;margin-top:10px;font-size:13px;border:1px solid var(--line);border-radius:8px}
-.rlist div{padding:5px 10px;border-bottom:1px solid var(--line);word-break:break-all}
+.rlist div{padding:5px 10px;border-bottom:1px solid var(--line);word-break:break-all;white-space:pre-wrap}
 .rlist div:last-child{border-bottom:0}
 #toast{position:fixed;right:24px;top:70px;background:var(--ok);color:#fff;padding:8px 16px;border-radius:8px;font-weight:700;font-size:13px;opacity:0;transition:.2s;pointer-events:none}
 #toast.show{opacity:1}
@@ -90,11 +90,11 @@ dialog select{width:100%}
   <h1>🛡️ ISMS 程序書條文檢索與合規查核</h1>
   <span id="olChip" class="chip">偵測中…</span><label>模型</label><select id="model"></select>
   <span id="userChip" class="chip" hidden></span><button class="btn ghost" id="bLogout" hidden>登出</button>
-  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
-  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx">📁 匯入資料夾</button>
+  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx / .pdf 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
+  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf">📁 匯入資料夾</button>
   <button class="btn ghost" id="bDelete">🗑 刪除</button>
   <button class="btn ghost" id="bReindex">⚙ 重建索引</button>
-  <input type="file" id="file" accept=".md,.txt,.docx" multiple hidden>
+  <input type="file" id="file" accept=".md,.txt,.docx,.pdf" multiple hidden>
   <input type="file" id="dir" webkitdirectory multiple hidden>
 </header>
 
@@ -137,7 +137,7 @@ dialog select{width:100%}
 
 <footer><span id="stat">系統就緒。</span><span id="docs"></span></footer>
 <div id="toast"></div>
-<div id="drop" hidden>📥 放開以匯入程序書（.md / .txt / .docx，可多個）</div>
+<div id="drop" hidden>📥 放開以匯入程序書（.md / .txt / .docx / .pdf，可多個）</div>
 
 <dialog id="dlgDel">
   <h3>刪除程序書</h3>
@@ -353,43 +353,68 @@ async function run(){
 async function stop(){ try{ await api('/api/cancel',{}); }catch(e){} if(st.ctrl) st.ctrl.abort(); }
 
 /* ---------- 匯入 / 刪除 / 重建索引 ---------- */
-function showJob(j, title){
+function showJob(j, title, agg){
   $('#jobTitle').textContent=title;
-  const total=j.total||0;
-  let html = total>0 ? `進度 ${j.done||0} / ${total}\n` : '';
-  $('#jobMsg').textContent = html + (j.running ? '' : (j.message||'完成'));
+  const results=(agg?agg.results:[]).concat(j.results||[]);
+  const total=agg?agg.total:(j.total||0);
+  const done=agg?agg.done+(j.done||0):(j.done||0);
+  let head = total>0 ? `進度 ${done} / ${total}\n` : '';
+  if(j.running && j.note) head += `⏳ ${j.note}\n`;
+  $('#jobMsg').textContent = head + (j.running ? '' : (j.message||'完成'));
   const old=$('#jobList'); if(old) old.remove();
-  if(j.results && j.results.length){
+  if(results.length){
     const box=el('div','rlist'); box.id='jobList';
-    j.results.forEach(r=>{ const d=el('div','',(r.ok?'✅ ':'❌ ')+r.name+(r.ok?'':'　'+r.msg)); box.appendChild(d); });
+    results.forEach(r=>{ const extra = r.ok ? r.msg.split('\n').slice(1).join('\n').trim() : r.msg; box.appendChild(el('div','',(r.ok?'✅ ':'❌ ')+r.name+(extra?'\n'+extra:''))); });
     $('#jobMsg').appendChild(box);
   }
+  return results;
 }
-async function pollJob(title){
+async function pollJob(title, agg){
   const dlg=$('#dlgJob'); $('#jobClose').hidden=true; $('#bar2').style.display='block';
   if(!dlg.open) dlg.showModal();
   while(true){
-    const j=await api('/api/job'); showJob(j,title);
-    if(!j.running){ $('#bar2').style.display='none'; $('#jobClose').hidden=false; await refreshStatus(); return j; }
+    const j=await api('/api/job'); showJob(j,title,agg);
+    if(!j.running){ return j; }
     await new Promise(r=>setTimeout(r,700));
   }
 }
+async function finishJob(){ $('#bar2').style.display='none'; $('#jobClose').hidden=false; await refreshStatus(); }
 $('#jobClose').onclick=()=>$('#dlgJob').close();
 async function startJob(path, body, title){
   try{ await api(path, body); }catch(e){ toast('⚠️ '+e.message); return null; }
-  return pollJob(title);
+  const j=await pollJob(title); await finishJob(); return j;
 }
-$('#bReindex').onclick=()=>{ if(confirm('將清除並重新建立全部索引，需要數分鐘。確定嗎？')) startJob('/api/reindex',{}, '⚙ 重建索引中…'); };
+$('#bReindex').onclick=()=>{ if(confirm('將清除並重新建立全部索引，需要數分鐘。含掃描 PDF 時，已辨識過的檔案不會重做 OCR。確定嗎？')) startJob('/api/reindex',{}, '⚙ 重建索引中…'); };
 function b64(buf){ let bin=''; for(let i=0;i<buf.length;i+=0x8000) bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000)); return btoa(bin); }
+const MAX_FILE=50*1024*1024, BATCH_BYTES=40*1024*1024;
 async function importFiles(fileList){
   const all=[...fileList]; if(!all.length) return;
-  const ok=all.filter(f=>/\.(md|txt|docx)$/i.test(f.name)); const skipped=all.length-ok.length;
-  if(!ok.length){ toast('⚠️ 沒有 .md / .txt / .docx 檔案'); return; }
-  const total=ok.reduce((n,f)=>n+f.size,0);
-  if(total>40*1024*1024){ toast('⚠️ 一次最多 40 MB，請分批匯入'); return; }
-  const files=[]; for(const f of ok) files.push({filename:f.name, content:b64(new Uint8Array(await f.arrayBuffer()))});
-  const j=await startJob('/api/import',{files}, `📥 匯入 ${ok.length} 份程序書${skipped?`（略過 ${skipped} 個非 .md/.txt/.docx 檔）`:''}`);
-  return j;
+  let ok=all.filter(f=>/\.(md|txt|docx|pdf)$/i.test(f.name)); const skipped=all.length-ok.length;
+  if(!ok.length){ toast('⚠️ 沒有 .md / .txt / .docx / .pdf 檔案'); return; }
+  const big=ok.filter(f=>f.size>MAX_FILE); ok=ok.filter(f=>f.size<=MAX_FILE);
+  const agg={done:big.length, total:ok.length+big.length,
+             results:big.map(f=>({name:f.name, ok:false, msg:'略過:單檔超過 50 MB'}))};
+  const batches=[]; let cur=[], size=0;                     // 依大小分批,避免一次送出數百 MB
+  for(const f of ok){ if(cur.length && size+f.size>BATCH_BYTES){ batches.push(cur); cur=[]; size=0; } cur.push(f); size+=f.size; }
+  if(cur.length) batches.push(cur);
+  const base=`📥 匯入 ${agg.total} 份程序書${skipped?`（略過 ${skipped} 個不支援的檔案）`:''}`;
+  const dlg=$('#dlgJob'); $('#jobClose').hidden=true; $('#bar2').style.display='block'; if(!dlg.open) dlg.showModal();
+  for(let k=0;k<batches.length;k++){
+    const title = batches.length>1 ? `${base}　第 ${k+1}/${batches.length} 批` : base;
+    $('#jobTitle').textContent=title; $('#jobMsg').textContent='讀取檔案中…';
+    const files=[]; for(const f of batches[k]) files.push({filename:f.name, content:b64(new Uint8Array(await f.arrayBuffer()))});
+    try{ await api('/api/import',{files}); }
+    catch(e){
+      const msg = /HTTP 409/.test(e.message) ? '已有其他匯入或索引工作進行中,請稍後再試' : e.message;
+      batches[k].forEach(f=>agg.results.push({name:f.name, ok:false, msg:'失敗:'+msg})); agg.done+=batches[k].length; continue;
+    }
+    const j=await pollJob(title, agg);
+    agg.results.push(...(j.results||[])); agg.done+=(j.results||[]).length;
+  }
+  const n_ok=agg.results.filter(r=>r.ok).length;
+  const j={running:false, message:`${n_ok===agg.total?'完成':'⚠️ 部分完成'}：成功匯入 ${n_ok} / ${agg.total} 份`, results:[], total:agg.total, done:0};
+  showJob(j, base, {done:agg.total, total:agg.total, results:agg.results});
+  await finishJob();
 }
 $('#bImport').onclick=()=>$('#file').click();
 $('#bImportDir').onclick=()=>$('#dir').click();

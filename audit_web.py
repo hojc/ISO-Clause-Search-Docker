@@ -40,8 +40,8 @@ import audit_core as core
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 DATA_DIR = core.BASE_DIR
-MAX_UPLOAD = 20 * 1024 * 1024          # 單檔上限 20 MB
-MAX_BATCH = 40 * 1024 * 1024           # 一次匯入的總大小上限 40 MB
+MAX_UPLOAD = 50 * 1024 * 1024          # 單檔上限 50 MB (掃描 PDF 常有數 MB 到十幾 MB)
+MAX_BATCH = 64 * 1024 * 1024           # 單次請求的總大小上限 64 MB (網頁會自動分批)
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
 COOKIE = "isms_session"
 ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete"}
@@ -78,7 +78,7 @@ def start_job(name, fn):
     with job_lock:
         if job["running"]:
             return False
-        job.update(running=True, name=name, message="", ok=True, total=0, done=0, results=[])
+        job.update(running=True, name=name, message="", ok=True, total=0, done=0, results=[], note="")
 
     def run():
         try:
@@ -354,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
         for f in files:
             name = os.path.basename(str(f.get("filename", "")).replace("\\", "/"))
             if not name.lower().endswith(core.SUPPORTED_EXTS):
-                rejected.append({"name": name or "(無檔名)", "ok": False, "msg": "略過:只支援 .md / .txt / .docx(舊版 .doc 請先另存為 .docx)"})
+                rejected.append({"name": name or "(無檔名)", "ok": False, "msg": "略過:只支援 .md / .txt / .docx / .pdf(舊版 .doc 請先另存為 .docx)"})
                 continue
             try:
                 raw = base64.b64decode(f.get("content", ""), validate=True)
@@ -365,12 +365,12 @@ class Handler(BaseHTTPRequestHandler):
                 rejected.append({"name": name, "ok": False, "msg": "略過:檔案是空的"})
                 continue
             if len(raw) > MAX_UPLOAD:
-                rejected.append({"name": name, "ok": False, "msg": "略過:單檔超過 20 MB"})
+                rejected.append({"name": name, "ok": False, "msg": "略過:單檔超過 50 MB"})
                 continue
             total += len(raw)
             if total > MAX_BATCH:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                return self._send(400, {"error": "一次匯入的總大小超過 40 MB,請分批匯入"})
+                return self._send(400, {"error": "單次請求總大小超過 64 MB"})
             path = os.path.join(tmp_dir, name)
             with open(path, "wb") as out:
                 out.write(raw)
@@ -385,12 +385,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 for name, path in accepted.items():
                     try:
-                        msg = system.add_or_update_document(path)
+                        msg = system.add_or_update_document(path, progress=lambda s, n=name: job.update(note=f"{n}:{s}"))
                         ok = msg.startswith("✅")
                     except Exception as e:
                         msg, ok = f"失敗:{e}", False
                     job["results"].append({"name": name, "ok": ok, "msg": msg})
                     job["done"] += 1
+                    job["note"] = ""
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             n_ok = sum(1 for r in job["results"] if r["ok"])
