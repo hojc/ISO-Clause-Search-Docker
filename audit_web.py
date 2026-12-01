@@ -17,6 +17,7 @@ ISMS 程序書條文檢索 —— 網頁版 (支援 HTTPS 與帳號登入)
 import argparse
 import base64
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -56,7 +57,7 @@ sessions = auth.SessionStore(float(os.environ.get("ISMS_SESSION_HOURS", "8")))
 throttle = auth.LoginThrottle()
 alog = auth.AccessLog(os.path.join(DATA_DIR, "access.log"))
 CFG = {"require_auth": os.environ.get("ISMS_REQUIRE_AUTH") == "1", "tls": False, "hsts": False,
-       "allowed": set(LOCAL_HOSTNAMES)}
+       "allowed": set(LOCAL_HOSTNAMES), "allow_ip": os.environ.get("ISMS_ALLOW_IP_HOSTS") == "1"}
 
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -127,6 +128,23 @@ def _hostname(netloc):
     return h.rsplit(":", 1)[0] if ":" in h else h
 
 
+def host_allowed(netloc):
+    """連線網址的主機部分是否允許。
+    - 名單內的名稱 (本機名稱 + ISMS_ALLOWED_HOSTS) 一律允許。
+    - 開啟 ISMS_ALLOW_IP_HOSTS 且已啟用登入時,任何「IP 位址」都允許:IP 位址不是 DNS 名稱,
+      DNS rebinding 攻擊用不上,所以電腦的 IP 變動 (DHCP) 時不必改設定。主機名稱仍須在名單內。"""
+    h = _hostname(netloc)
+    if h in CFG["allowed"]:
+        return True
+    if CFG["allow_ip"] and auth_enabled():
+        try:
+            ipaddress.ip_address(h.strip("[]"))
+            return True
+        except ValueError:
+            return False
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ISMSSearch/2"
     timeout = 120           # 讀取逾時:也涵蓋 TLS 握手,避免連線卡住
@@ -136,14 +154,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- Host / Origin:只接受設定允許的名稱 (擋 DNS rebinding 與跨站請求) ----
     def _check_host(self):
-        if _hostname(self.headers.get("Host")) not in CFG["allowed"]:
-            self._send(403, {"error": "forbidden host (若從其他電腦連線,請設定 ISMS_ALLOWED_HOSTS)"})
+        if not host_allowed(self.headers.get("Host")):
+            self._send(403, {"error": "forbidden host (若從其他電腦連線,請設定 ISMS_ALLOWED_HOSTS 或 ISMS_ALLOW_IP_HOSTS=1)"})
             return False
         return True
 
     def _check_origin(self):
         origin = self.headers.get("Origin")
-        if origin and _hostname(urlparse(origin).netloc) not in CFG["allowed"]:
+        if origin and not host_allowed(urlparse(origin).netloc):
             self._send(403, {"error": "forbidden origin"})
             return False
         return True
@@ -512,6 +530,8 @@ def main():
                     help="自簽憑證要包含的主機名稱或 IP,逗號分隔 (環境變數 ISMS_TLS_HOSTS)")
     ap.add_argument("--allowed-hosts", default=env("ISMS_ALLOWED_HOSTS", ""),
                     help="允許的連線網址主機名稱,逗號分隔;從其他電腦連線時必填 (環境變數 ISMS_ALLOWED_HOSTS)")
+    ap.add_argument("--allow-ip-hosts", action="store_true",
+                    help="允許用任何 IP 位址連線 (電腦 IP 由 DHCP 配發、會變動時使用);僅在已啟用登入時生效 (環境變數 ISMS_ALLOW_IP_HOSTS=1)")
     ap.add_argument("--require-auth", action="store_true", help="強制登入:即使尚未建立帳號也不開放使用 (環境變數 ISMS_REQUIRE_AUTH=1)")
     ap.add_argument("--add-user", metavar="帳號", help="建立帳號,或對已存在的帳號改密碼")
     ap.add_argument("--role", choices=auth.ROLES, help="角色:admin 可匯入/刪除/重建索引,user 只能檢索 (預設:第一個帳號為 admin)")
@@ -524,6 +544,8 @@ def main():
         return
     if a.require_auth:
         CFG["require_auth"] = True
+    if a.allow_ip_hosts:
+        CFG["allow_ip"] = True
     split = lambda s: [x.strip() for x in (s or "").split(",") if x.strip()]
     tls_hosts = split(a.tls_hosts)
     for h in split(a.allowed_hosts) + tls_hosts:
@@ -563,7 +585,8 @@ def main():
     url = f"{scheme}://127.0.0.1:{a.port}"
     print(f"ISMS 條文檢索 (網頁版) 已啟動:{url}")
     print(f"  登入:{'已啟用 (' + str(len(users.list())) + ' 個帳號)' if auth_enabled() else '未啟用 (僅本機使用)'}"
-          f"　HTTPS:{'已啟用' if ssl_ctx else '未啟用'}")
+          f"　HTTPS:{'已啟用' if ssl_ctx else '未啟用'}"
+          f"　IP 連線:{'允許任何 IP' if CFG['allow_ip'] and auth_enabled() else '僅限名單內名稱'}")
     if fp:
         print(f"  自簽憑證指紋 (SHA-256):{fp}\n  瀏覽器會顯示「不安全」警告,核對指紋後可繼續;或改用 --cert/--key 提供公司憑證。")
     print("關閉此視窗或按 Ctrl+C 即可結束。")

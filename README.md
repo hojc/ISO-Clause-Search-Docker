@@ -80,12 +80,32 @@ docker run --rm -it -v isms-data:/data isms-search:latest \
 
 ## 讓同事從其他電腦連線
 只在「已建立帳號、已啟用 HTTPS」之後才這樣做。
-1. 發佈埠號改成區網可連：`-p 8765:8765`（或指定本機區網 IP）。
-2. 設定允許的網址與憑證名稱（填同事實際輸入的主機名稱或 IP）：  
-   `-e ISMS_ALLOWED_HOSTS=isms.company.local,192.168.1.10 -e ISMS_TLS_HOSTS=isms.company.local,192.168.1.10`  
-   沒有設定時，從其他電腦連線會被擋下（回 `forbidden host`），這是防止偽造主機名稱的保護。
-3. 若更改 `ISMS_TLS_HOSTS`，自簽憑證會在下次啟動重新產生，同事要重新信任。
-4. 這個服務沒有內建防火牆或單一登入；請用公司防火牆限制來源，不要放到網際網路上。
+
+**1. 發佈埠號改成區網可連**：`-p 8765:8765`。
+
+**2. 允許其他電腦連線**，依你的網路選一種（可以同時用）：
+
+| 做法 | 設定 | 適用 |
+|---|---|---|
+| **允許任何 IP**（電腦 IP 由 DHCP 配發、會變動時用這個） | `-e ISMS_ALLOW_IP_HOSTS=1` | 同事輸入電腦目前的 IP，例如 `https://10.1.204.58:8765`。IP 變了不必改任何設定，只要告訴同事新的 IP。 |
+| **用電腦名稱連線**（同事不必記 IP） | `-e ISMS_ALLOWED_HOSTS=電腦名稱.local -e ISMS_TLS_HOSTS=電腦名稱.local` | `https://電腦名稱.local:8765`。靠 mDNS 解析，Mac、iPhone、Windows 10/11 多半可用；不同網段（VLAN）或公司擋多播封包時會解析失敗。電腦名稱在 Mac 用 `scutil --get LocalHostName` 查。 |
+| **公司內部 DNS 名稱** | `-e ISMS_ALLOWED_HOSTS=isms.company.local` + 公司憑證 | 請 IT 建立名稱並指向這台電腦（IP 會變就需要 IT 做動態 DNS 登錄）。最穩定，也能搭配公司憑證消除瀏覽器警告。 |
+
+查電腦目前的 IP：Mac `ipconfig getifaddr en0`；Windows `ipconfig`。
+
+**為什麼「允許任何 IP」是安全的**：伺服器檢查連線網址的主機部分，是為了防止攻擊者用自己網域指向你的電腦（DNS rebinding）。IP 位址不是 DNS 名稱，這種攻擊用不上，所以 IP 可以放行；主機名稱仍然必須在名單內。這個選項只在「已啟用登入」時生效。
+
+**3. 自簽憑證不需要寫入 IP**：用 IP 連線時瀏覽器本來就會因為自簽憑證出現警告，同事核對指紋後繼續即可。IP 變動不影響憑證。要完全消除警告，需要公司簽發、對應名稱的憑證（`ISMS_TLS_CERT` / `ISMS_TLS_KEY`）。
+
+**4. 範例**
+```
+docker run -d --name isms-search --restart unless-stopped \
+  -p 8765:8765 \
+  -e ISMS_ALLOW_IP_HOSTS=1 \
+  -v isms-data:/data isms-search:latest
+```
+
+**5. 注意**：沒有內建防火牆、單一登入或多重驗證；請用公司網路限制來源，不要放到網際網路上。電腦睡眠或關機時同事就連不上。
 
 ## 使用
 1. 頁面右上角的「Ollama 已連線 · N 個模型」會每 8 秒重新偵測；新下載或移除模型後，模型下拉選單會自動更新。
