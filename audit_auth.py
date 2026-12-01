@@ -354,6 +354,22 @@ def ensure_self_signed(tls_dir, hosts):
     return cert_p, key_p, cert.fingerprint(hashes.SHA256()).hex(":").upper()
 
 
+def cert_info(cert_path):
+    """讀憑證檔 (只讀公開的憑證,不碰私鑰),回傳指紋、到期日、剩餘天數與涵蓋的名稱。"""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    c = x509.load_pem_x509_certificate(open(cert_path, "rb").read())
+    na = c.not_valid_after_utc if hasattr(c, "not_valid_after_utc") else c.not_valid_after
+    if na.tzinfo is None:
+        na = na.replace(tzinfo=datetime.timezone.utc)
+    try:
+        san = [str(n.value) for n in c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value]
+    except x509.ExtensionNotFound:
+        san = []
+    return {"fingerprint": c.fingerprint(hashes.SHA256()).hex(":").upper(), "not_after": na.date().isoformat(),
+            "days_left": (na - datetime.datetime.now(datetime.timezone.utc)).days, "san": san}
+
+
 def make_ssl_context(cert, key):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2

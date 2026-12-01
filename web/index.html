@@ -17,7 +17,7 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:var(--fs)/1.65 -apple-system,"PingFang TC","Microsoft JhengHei UI","Noto Sans CJK TC",sans-serif;display:flex;flex-direction:column;height:100vh}
 header{background:var(--head);color:#fff;padding:12px 24px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-header h1{font-size:17px;margin:0;font-weight:700;flex:1;min-width:150px;white-space:nowrap}
+header h1{font-size:17px;margin:0;font-weight:700;flex:1;min-width:350px}
 header label{color:#cbd5e1;font-size:12px;font-weight:600}
 select,button,textarea{font:inherit;color:inherit}
 select{padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
@@ -64,6 +64,17 @@ hr{border:0;border-top:1px solid var(--line);margin:12px 0 0;width:100%}
 .verdict{font-size:22px;font-weight:800;padding:12px 16px}
 .lab{padding:8px 16px 0;color:var(--sub);font-size:12px;font-weight:700}
 .note{padding:8px 16px 12px;color:var(--sub);font-size:12px}
+.sg{margin:14px 0 4px;font-weight:800;font-size:13px;color:var(--sub);letter-spacing:.04em}
+.st{width:100%;border-collapse:collapse;font-size:13px}
+.st td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.st td:first-child{width:170px;color:var(--sub);font-weight:600;white-space:nowrap}
+.st td:last-child{word-break:break-all}
+.st code{background:var(--chip);color:var(--blue);padding:1px 6px;border-radius:5px;font-size:11px;white-space:nowrap}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:#94a3b8}
+.dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)} .dot.bad{background:var(--bad)}
+.wn{padding:8px 12px;border-radius:8px;margin-bottom:8px;font-size:13px;font-weight:600;border:1px solid var(--line)}
+.wn.bad{background:#fee2e2;color:#991b1b;border-color:#fca5a5} .wn.warn{background:#fef3c7;color:#92400e;border-color:#fcd34d}
+.wn.info{background:var(--chip);color:var(--blue)}
 ::selection{background:var(--sel)}
 .empty{color:var(--sub);padding:16px 4px;white-space:pre-wrap}
 footer{background:var(--head);color:#94a3b8;font-size:12px;padding:6px 24px;display:flex;justify-content:space-between}
@@ -94,6 +105,7 @@ dialog select{width:100%}
   <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf / .xlsx / .xls">📁 匯入資料夾</button>
   <button class="btn ghost" id="bDelete">🗑 刪除</button>
   <button class="btn ghost" id="bReindex">⚙ 重建索引</button>
+  <button class="btn ghost" id="bSettings" title="查看目前的連線、登入與網路設定">🌐 連線設定</button>
   <input type="file" id="file" accept=".md,.txt,.docx,.pdf,.xlsx,.xlsm,.xls" multiple hidden>
   <input type="file" id="dir" webkitdirectory multiple hidden>
 </header>
@@ -144,6 +156,12 @@ dialog select{width:100%}
   <div class="sub" style="margin-bottom:8px">原始檔與索引都會刪除，無法復原。</div>
   <select id="delSel"></select>
   <div class="btns"><button class="btn" id="delCancel">取消</button><button class="btn stop" id="delOk">確定刪除</button></div>
+</dialog>
+<dialog id="dlgSet" style="max-width:820px;width:94vw">
+  <h3>🌐 目前的連線設定</h3>
+  <div class="sub" style="margin-bottom:10px">唯讀。要修改請調整啟動設定 (環境變數) 後重新建立容器;資料卷內的程序書與帳號不受影響。</div>
+  <div id="setBody" style="max-height:62vh;overflow:auto"></div>
+  <div class="btns"><button class="btn" id="setCopy">📋 複製設定摘要</button><button class="btn" id="setClose">關閉</button></div>
 </dialog>
 <dialog id="dlgJob">
   <h3 id="jobTitle">處理中…</h3>
@@ -212,7 +230,7 @@ async function refreshStatus(){
   $('#userChip').hidden = $('#bLogout').hidden = !au.enabled;
   if(au.enabled) $('#userChip').textContent = `👤 ${au.user}${au.role==='admin'?'（管理員）':''}`;
   st.isAdmin = au.role === 'admin';
-  ['bImport','bImportDir','bDelete','bReindex'].forEach(i=>{ $('#'+i).hidden = !st.isAdmin; });
+  ['bImport','bImportDir','bDelete','bReindex','bSettings'].forEach(i=>{ $('#'+i).hidden = !st.isAdmin; });
   return s;
 }
 async function loadExamples(){
@@ -444,6 +462,32 @@ $('#bDelete').onclick=async()=>{
 };
 $('#delCancel').onclick=()=>$('#dlgDel').close();
 $('#delOk').onclick=()=>{ const f=$('#delSel').value; $('#dlgDel').close(); if(f) startJob('/api/delete',{filename:f},'🗑 刪除 '+f+'…'); };
+
+/* ---------- 連線設定 (管理員) ---------- */
+let setText='';
+async function showSettings(){
+  let d;
+  try{ d=await api('/api/settings'); }catch(e){ toast('⚠️ '+e.message); return; }
+  const box=$('#setBody'); box.innerHTML=''; const lines=[];
+  d.warnings.forEach(w=>box.appendChild(el('div','wn '+w.level,(w.level==='bad'?'⛔ ':w.level==='warn'?'⚠️ ':'ℹ️ ')+w.text)));
+  d.groups.forEach(g=>{
+    box.appendChild(el('div','sg',g.title)); lines.push('', '【'+g.title+'】');
+    const t=el('table','st');
+    g.rows.forEach(r=>{
+      const tr=el('tr'); tr.appendChild(el('td','',r.label));
+      const td=el('td'); td.appendChild(el('span','dot '+r.state)); td.appendChild(document.createTextNode(r.value));
+      if(r.env){ td.appendChild(document.createTextNode('　')); td.appendChild(el('code','',r.env)); }
+      tr.appendChild(td); t.appendChild(tr);
+      lines.push(`${r.label}：${r.value}`+(r.env?`　[${r.env}]`:''));
+    });
+    box.appendChild(t);
+  });
+  setText=`ISMS 檢索服務連線設定　${new Date().toLocaleString('zh-TW')}`+lines.join('\n');
+  $('#dlgSet').showModal();
+}
+$('#bSettings').onclick=showSettings;
+$('#setClose').onclick=()=>$('#dlgSet').close();
+$('#setCopy').onclick=()=>copy(setText,'設定摘要');
 
 /* ---------- 事件 ---------- */
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{

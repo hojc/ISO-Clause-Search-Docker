@@ -68,6 +68,7 @@ docker run -d --name isms-search --restart unless-stopped \
 - 稽核記錄輪替改為保留 10 份舊檔（約 55 MB），原本只留 1 份。
 - 新增 `--show-log` 指令查看與匯出稽核記錄（可依事件、帳號、筆數篩選）。
 - 新增 `ISMS_PROXY_PROTOCOL`：前面有 HAProxy 時記錄真實來源位址（Docker 預設只會看到 Docker 閘道位址）。
+- 管理員畫面新增「🌐 連線設定」：唯讀顯示目前生效的連線、登入與網路設定（含對應的環境變數與風險提醒）。
 - README 新增「登入紀錄」與「所有網段都能連、必須登入」的完整設定。
 
 ## v2.0.1 的修正

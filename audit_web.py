@@ -59,7 +59,7 @@ login_slots = threading.BoundedSemaphore(4)
 alog = auth.AccessLog(os.path.join(DATA_DIR, "access.log"))
 CFG = {"require_auth": os.environ.get("ISMS_REQUIRE_AUTH") == "1", "tls": False, "hsts": False,
        "allowed": set(LOCAL_HOSTNAMES), "allow_ip": os.environ.get("ISMS_ALLOW_IP_HOSTS") == "1",
-       "proxy_protocol": os.environ.get("ISMS_PROXY_PROTOCOL") == "1"}
+       "proxy_protocol": os.environ.get("ISMS_PROXY_PROTOCOL") == "1", "cert_custom": False, "tls_info": None, "bind": ("?", 0)}
 
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -120,6 +120,76 @@ def status_payload(sess):
                     "role": sess["role"]}}
     out.update(ollama_state())
     return out
+
+
+def settings_payload(client_ip, host_header):
+    """管理員用的「目前連線設定」:每一項附上對應的環境變數,並對有風險的組合提出提醒。只讀、不含密碼與私鑰。"""
+    en = auth_enabled()
+    bind_host, bind_port = CFG.get("bind", ("?", 0))
+    local_bind = bind_host in ("127.0.0.1", "localhost", "::1")
+    accts = users.list()
+    n_admin = sum(1 for _, r in accts if r == "admin")
+    tls, ti = CFG["tls"], CFG.get("tls_info") or {}
+    ip_eff = CFG["allow_ip"] and en
+    local_names = sorted(LOCAL_HOSTNAMES)
+    extra_names = sorted(CFG["allowed"] - LOCAL_HOSTNAMES)
+    try:
+        log_size = os.path.getsize(alog.path)
+    except OSError:
+        log_size = 0
+    now = time.strftime("%Y-%m-%d %H:%M:%S %z")
+    docker_gw = False
+    try:
+        ipa = ipaddress.ip_address(client_ip)
+        docker_gw = ipa in ipaddress.ip_network("172.16.0.0/12") and str(ipa).endswith(".1")
+    except ValueError:
+        pass
+
+    def row(label, value, env="", state="info"):
+        return {"label": label, "value": value, "env": env, "state": state}
+    groups = [
+        {"title": "連線方式", "rows": [
+            row("通訊協定", "HTTPS (TLS 1.2 以上)" if tls else "HTTP (未加密)", "ISMS_HTTPS", "ok" if tls else "warn"),
+            row("憑證來源", ("自備憑證" if CFG["cert_custom"] else "自簽憑證 (瀏覽器會顯示警告)") if tls else "—",
+                "ISMS_TLS_CERT / ISMS_TLS_KEY", "ok" if CFG["cert_custom"] else "info"),
+            row("憑證到期日", f"{ti.get('not_after', '—')} (剩 {ti.get('days_left')} 天)" if ti else "—", "",
+                "warn" if ti and ti.get("days_left", 999) < 30 else "info"),
+            row("憑證指紋 (SHA-256)", ti.get("fingerprint", "—"), "", "info"),
+            row("憑證涵蓋的名稱", "、".join(ti.get("san", [])) or "—", "ISMS_TLS_HOSTS", "info"),
+            row("伺服器綁定", f"{bind_host}:{bind_port}" + ("　(僅本機)" if local_bind else "　(所有網路介面;對外開放範圍由 docker 的 -p 決定)"),
+                "--host / --port", "info")]},
+        {"title": "存取控制", "rows": [
+            row("登入", "已啟用" if en else "未啟用 (連得到的人都能使用)", "ISMS_REQUIRE_AUTH",
+                "ok" if en else ("bad" if not local_bind else "warn")),
+            row("強制登入", "是 (沒有帳號時沒有人能使用)" if CFG["require_auth"] else "否 (建立帳號後自動啟用)", "ISMS_REQUIRE_AUTH", "info"),
+            row("帳號", f"{len(accts)} 個 (管理員 {n_admin}、一般使用者 {len(accts) - n_admin})", "", "info"),
+            row("登入逾時", f"閒置 {sessions.idle / 3600:g} 小時", "ISMS_SESSION_HOURS", "info"),
+            row("失敗鎖定", f"同一帳號連續失敗 {throttle.free} 次後鎖 {throttle.base} 秒,之後倍增,最長 {throttle.cap // 60} 分鐘", "", "info")]},
+        {"title": "網路範圍", "rows": [
+            row("允許任何 IP 連線",
+                "是 (生效中)" if ip_eff else ("已設定,但目前沒有啟用登入,所以未生效" if CFG["allow_ip"] else "否"),
+                "ISMS_ALLOW_IP_HOSTS", "ok" if ip_eff else ("warn" if CFG["allow_ip"] else "info")),
+            row("允許的主機名稱", "、".join(local_names + extra_names), "ISMS_ALLOWED_HOSTS", "info"),
+            row("真實來源位址", "由代理提供 (PROXY protocol)" if CFG["proxy_protocol"] else "直接連線位址", "ISMS_PROXY_PROTOCOL", "info")]},
+        {"title": "目前這個連線與記錄", "rows": [
+            row("伺服器看到你的位址", client_ip + ("　(看起來是 Docker 閘道,不是你的真實位址)" if docker_gw and not CFG["proxy_protocol"] else ""),
+                "", "warn" if docker_gw and not CFG["proxy_protocol"] else "info"),
+            row("你使用的網址 (Host)", host_header or "—", "", "info"),
+            row("伺服器時間", f"{now}", "TZ", "info"),
+            row("稽核記錄", f"{alog.path}　(目前檔案 {log_size / 1024:.0f} KB,輪替保留 {alog.KEEP} 份舊檔)", "", "info")]},
+    ]
+    warnings = []
+    if not en and not local_bind:
+        warnings.append({"level": "bad", "text": "沒有啟用登入,伺服器綁定在所有網路介面。請確認埠號只發佈到 127.0.0.1,或立即建立帳號。"})
+    if en and not tls:
+        warnings.append({"level": "warn", "text": "已啟用登入但沒有 HTTPS:密碼會以明文在網路上傳送。"})
+    if CFG["allow_ip"] and not en:
+        warnings.append({"level": "warn", "text": "已設定允許任何 IP,但目前沒有啟用登入,這個設定不會生效。"})
+    if ti and ti.get("days_left", 999) < 30:
+        warnings.append({"level": "warn", "text": f"憑證將在 {ti['days_left']} 天內到期。"})
+    if docker_gw and not CFG["proxy_protocol"]:
+        warnings.append({"level": "info", "text": "伺服器看到的來源位址像是 Docker 閘道,稽核記錄無法分辨真實來源。做法見 README「登入紀錄」。"})
+    return {"groups": groups, "warnings": warnings}
 
 
 def _hostname(netloc):
@@ -268,6 +338,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, status_payload(sess))
         if path == "/api/job":
             return self._send(200, dict(job))
+        if path == "/api/settings":
+            if sess["role"] != "admin":
+                return self._send(403, {"error": "需要管理員權限"})
+            return self._send(200, settings_payload(self._ip(), self.headers.get("Host")))
         if path == "/api/examples":
             q = parse_qs(u.query)
             mode = (q.get("mode") or ["search"])[0]
@@ -611,9 +685,14 @@ def main():
             if a.cert and a.key:
                 cert, key = a.cert, a.key
                 CFG["hsts"] = True          # 使用者自備的正式憑證才送 HSTS (自簽憑證送了會讓瀏覽器無法略過警告)
+                CFG["cert_custom"] = True
             else:
                 cert, key, fp = auth.ensure_self_signed(os.path.join(DATA_DIR, "tls"), tls_hosts)
             ssl_ctx = auth.make_ssl_context(cert, key)
+            try:
+                CFG["tls_info"] = auth.cert_info(cert)
+            except Exception:
+                CFG["tls_info"] = None
         except ImportError:
             sys.exit("產生自簽憑證需要 cryptography 套件:pip install cryptography (或用 --cert / --key 提供憑證)")
         except Exception as e:
@@ -634,6 +713,7 @@ def main():
     except OSError as e:
         sys.exit(f"無法使用連接埠 {a.port}:{e}\n可改用 --port 其他數字,或確認是否已有另一個視窗在執行。")
     httpd.ssl_ctx = ssl_ctx
+    CFG["bind"] = (a.host, a.port)
     scheme = "https" if ssl_ctx else "http"
     url = f"{scheme}://127.0.0.1:{a.port}"
     print(f"ISMS 條文檢索 (網頁版) 已啟動:{url}")
