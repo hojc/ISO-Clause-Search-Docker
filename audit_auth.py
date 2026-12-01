@@ -222,25 +222,78 @@ class LoginThrottle:
 
 
 class AccessLog:
-    """登入與管理動作的稽核記錄 (每行一筆 JSON)。不記錄提問內容與密碼。超過 5 MB 輪替一次。"""
+    """登入與管理動作的稽核記錄 (每行一筆 JSON)。不記錄提問內容與密碼。
+    單檔超過 5 MB 就輪替 (access.log.1 … access.log.10,最多保留 10 份舊檔,約 55 MB);時間含時區。"""
+    MAX_BYTES = 5 * 1024 * 1024
+    KEEP = 10
 
     def __init__(self, path):
         self.path = path
         self._lock = threading.Lock()
 
+    def _rotate(self):
+        for i in range(self.KEEP, 0, -1):
+            src = self.path if i == 1 else f"{self.path}.{i - 1}"
+            if os.path.exists(src):
+                os.replace(src, f"{self.path}.{i}")
+
     def write(self, event, user="", ip="", **detail):
-        rec = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "event": event, "user": user, "ip": ip}
+        rec = {"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+               "event": event, "user": user, "ip": ip}
         rec.update(detail)
         line = json.dumps(rec, ensure_ascii=False)
         with self._lock:
             try:
                 os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-                if os.path.exists(self.path) and os.path.getsize(self.path) > 5 * 1024 * 1024:
-                    os.replace(self.path, self.path + ".1")
+                if os.path.exists(self.path) and os.path.getsize(self.path) > self.MAX_BYTES:
+                    self._rotate()
                 with open(self.path, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
             except OSError:
                 pass
+
+    def read(self):
+        """依時間順序讀出所有紀錄 (含已輪替的舊檔);壞掉的行略過。"""
+        files = [f"{self.path}.{i}" for i in range(self.KEEP, 0, -1)] + [self.path]
+        out = []
+        for p in files:
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    for ln in f:
+                        try:
+                            out.append(json.loads(ln))
+                        except ValueError:
+                            continue
+            except OSError:
+                continue
+        return out
+
+
+_PROXY_V1_RE = re.compile(rb'^PROXY (TCP4|TCP6) ([0-9a-fA-F:.]{2,45}) ([0-9a-fA-F:.]{2,45}) (\d{1,5}) (\d{1,5})$')
+
+
+def read_proxy_header(sock, timeout=5.0):
+    """讀取 PROXY protocol v1 標頭 (HAProxy 的 send-proxy 會送出),回傳 (來源 IP, 來源埠);
+    PROXY UNKNOWN 回傳 None;格式不對就丟出 ConnectionError (連線應直接中斷)。"""
+    sock.settimeout(timeout)
+    buf = b""
+    while not buf.endswith(b"\r\n"):
+        ch = sock.recv(1)
+        if not ch or len(buf) >= 107:
+            raise ConnectionError("PROXY header missing or too long")
+        buf += ch
+    line = buf[:-2]
+    if line == b"PROXY UNKNOWN" or line.startswith(b"PROXY UNKNOWN "):
+        return None
+    m = _PROXY_V1_RE.match(line)
+    if not m:
+        raise ConnectionError("bad PROXY header")
+    ip = m.group(2).decode("ascii")
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        raise ConnectionError("bad PROXY source address")
+    return ip, int(m.group(4))
 
 
 # ---------------- HTTPS ----------------

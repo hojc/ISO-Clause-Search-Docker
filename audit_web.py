@@ -58,7 +58,8 @@ throttle = auth.LoginThrottle()
 login_slots = threading.BoundedSemaphore(4)
 alog = auth.AccessLog(os.path.join(DATA_DIR, "access.log"))
 CFG = {"require_auth": os.environ.get("ISMS_REQUIRE_AUTH") == "1", "tls": False, "hsts": False,
-       "allowed": set(LOCAL_HOSTNAMES), "allow_ip": os.environ.get("ISMS_ALLOW_IP_HOSTS") == "1"}
+       "allowed": set(LOCAL_HOSTNAMES), "allow_ip": os.environ.get("ISMS_ALLOW_IP_HOSTS") == "1",
+       "proxy_protocol": os.environ.get("ISMS_PROXY_PROTOCOL") == "1"}
 
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -149,6 +150,17 @@ def host_allowed(netloc):
 class Handler(BaseHTTPRequestHandler):
     server_version = "ISMSSearch/2"
     timeout = 120           # 讀取逾時:也涵蓋 TLS 握手,避免連線卡住
+
+    def setup(self):
+        """啟用 PROXY protocol 時,先讀前置標頭取得真實來源位址,再做 TLS 握手 (標頭是明文,在握手之前)。"""
+        if CFG["proxy_protocol"]:
+            src = auth.read_proxy_header(self.request)
+            if src:
+                self.client_address = src
+            ctx = getattr(self.server, "ssl_ctx", None)
+            if ctx:
+                self.request = ctx.wrap_socket(self.request, server_side=True, do_handshake_on_connect=False)
+        super().setup()
 
     def log_message(self, fmt, *args):
         pass
@@ -322,11 +334,14 @@ class Handler(BaseHTTPRequestHandler):
         username = str(data.get("username", "")).strip()
         password = str(data.get("password", ""))
         k_user = f"u|{ip}|{username.lower()[:64]}"          # 只鎖「來源位址 + 帳號」,不影響其他帳號
+        ctx = {"ua": (self.headers.get("User-Agent") or "")[:120], "host": (self.headers.get("Host") or "")[:100]}
         wait = throttle.remaining(k_user)
         if wait:
+            audit("login_locked", username[:64], ip, retry=wait, **ctx)      # 被鎖定而拒絕的嘗試也要留下紀錄
             return self._send(429, {"error": f"此帳號登入失敗次數過多,請 {wait} 秒後再試", "retry": wait},
                               headers={"Retry-After": str(wait)})
-        u = users.get(username) if len(username) <= 64 and len(password) <= 256 else None
+        invalid = len(username) > 64 or len(password) > 256
+        u = None if invalid else users.get(username)
         with login_slots:                                    # 同時最多 4 個密碼雜湊運算,避免大量嘗試拖垮 CPU
             if u:
                 ok = auth.verify_password(password, u["hash"])
@@ -335,12 +350,14 @@ class Handler(BaseHTTPRequestHandler):
                 ok = False
         if not ok:
             throttle.fail(k_user)
-            audit("login_fail", username[:64], ip)
+            # 紀錄內註明原因 (只給管理員看);回給使用者的訊息一律相同,避免被拿來探測帳號是否存在
+            audit("login_fail", username[:64], ip,
+                  reason="invalid_input" if invalid else ("bad_password" if u else "unknown_user"), **ctx)
             return self._send(401, {"error": "帳號或密碼錯誤"})
         throttle.ok(k_user)
         name, role = u.get("name", username), u.get("role", "user")
         tok = sessions.create(name, role, ph=u["hash"])
-        audit("login_ok", name, ip)
+        audit("login_ok", name, ip, **ctx)
         self._send(200, {"ok": True, "user": name, "role": role}, headers={"Set-Cookie": self._cookie(tok)})
 
     def _import(self, data, sess):
@@ -468,7 +485,7 @@ class Server(ThreadingHTTPServer):
 
     def get_request(self):
         sock, addr = self.socket.accept()
-        if self.ssl_ctx:            # 握手延後到工作執行緒第一次讀取,慢速連線不會卡住 accept
+        if self.ssl_ctx and not CFG["proxy_protocol"]:      # 握手延後到工作執行緒第一次讀取,慢速連線不會卡住 accept
             sock = self.ssl_ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
         return sock, addr
 
@@ -521,6 +538,26 @@ def manage_users(a):
     return False
 
 
+def show_log(a):
+    """查看稽核記錄 (含已輪替的舊檔)。例:--show-log --log-event login_fail,login_locked --log-last 100"""
+    if not a.show_log:
+        return False
+    events = {e.strip() for e in (a.log_event or "").split(",") if e.strip()}
+    rows = [r for r in alog.read()
+            if (not events or r.get("event") in events) and (not a.log_user or str(r.get("user", "")).lower() == a.log_user.lower())]
+    rows = rows[-a.log_last:] if a.log_last > 0 else rows
+    if not rows:
+        print("沒有符合的記錄。")
+        return True
+    for r in rows:
+        if a.log_json:
+            print(json.dumps(r, ensure_ascii=False))
+            continue
+        extra = " ".join(f"{k}={v}" for k, v in r.items() if k not in ("time", "event", "user", "ip") and v != "")
+        print(f"{r.get('time', '')}\t{r.get('event', '')}\t{r.get('user', '') or '-'}\t{r.get('ip', '') or '-'}\t{extra}")
+    return True
+
+
 def main():
     global system
     env = os.environ.get
@@ -544,10 +581,20 @@ def main():
     ap.add_argument("--password-stdin", action="store_true", help="從標準輸入讀密碼 (給腳本用;一般請不加,改用互動輸入)")
     ap.add_argument("--del-user", metavar="帳號")
     ap.add_argument("--list-users", action="store_true")
+    ap.add_argument("--show-log", action="store_true", help="查看稽核記錄 (登入成功 / 失敗 / 鎖定、匯入、刪除…)")
+    ap.add_argument("--log-event", metavar="事件", help="只看指定事件,逗號分隔,例如 login_fail,login_locked")
+    ap.add_argument("--log-user", metavar="帳號", help="只看指定帳號")
+    ap.add_argument("--log-last", type=int, default=50, metavar="N", help="只看最後 N 筆 (預設 50;0 = 全部)")
+    ap.add_argument("--log-json", action="store_true", help="輸出 JSON 格式 (方便匯出或交給其他工具)")
+    ap.add_argument("--proxy-protocol", action="store_true", default=os.environ.get("ISMS_PROXY_PROTOCOL") == "1",
+                    help="連線前方有 HAProxy 這類代理並使用 send-proxy 時,取得真實來源位址 (環境變數 ISMS_PROXY_PROTOCOL=1)。"
+                         "啟用後每個連線都必須先送 PROXY 標頭,埠號只能開放給代理本身")
     a = ap.parse_args()
 
-    if manage_users(a):
+    if manage_users(a) or show_log(a):
         return
+    if a.proxy_protocol:
+        CFG["proxy_protocol"] = True
     if a.require_auth:
         CFG["require_auth"] = True
     if a.allow_ip_hosts:
@@ -592,7 +639,8 @@ def main():
     print(f"ISMS 條文檢索 (網頁版) 已啟動:{url}")
     print(f"  登入:{'已啟用 (' + str(len(users.list())) + ' 個帳號)' if auth_enabled() else '未啟用 (僅本機使用)'}"
           f"　HTTPS:{'已啟用' if ssl_ctx else '未啟用'}"
-          f"　IP 連線:{'允許任何 IP' if CFG['allow_ip'] and auth_enabled() else '僅限名單內名稱'}")
+          f"　IP 連線:{'允許任何 IP' if CFG['allow_ip'] and auth_enabled() else '僅限名單內名稱'}"
+          f"　真實來源位址:{'由代理 (PROXY protocol) 提供' if CFG['proxy_protocol'] else '直接連線位址'}")
     if fp:
         print(f"  自簽憑證指紋 (SHA-256):{fp}\n  瀏覽器會顯示「不安全」警告,核對指紋後可繼續;或改用 --cert/--key 提供公司憑證。")
     print("關閉此視窗或按 Ctrl+C 即可結束。")

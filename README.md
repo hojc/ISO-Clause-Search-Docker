@@ -26,7 +26,7 @@
 - **多種匯入格式**：`.md`、`.txt`、`.docx`、`.pdf`（含掃描檔 OCR）、`.xlsx` / `.xlsm` / `.xls`。可一次選多個檔案、整個資料夾，或直接拖放。
 - **條款結構化檢索**：依條號切塊並保留階層（`4 > 4.7 > 4.7.3`）；以向量檢索加 BM25 關鍵字檢索融合排序。LLM 只負責挑選編號，**條文原文由程式從索引帶出**，不會被模型改寫。
 - **自動偵測模型**：每 8 秒重新查詢 Ollama 目前安裝的模型，下拉選單自動更新。
-- **登入與 HTTPS**：帳號、管理員 / 一般使用者角色、登入失敗鎖定、稽核記錄；自動產生自簽憑證，也可使用公司憑證。
+- **登入與 HTTPS**：帳號、管理員 / 一般使用者角色、登入失敗鎖定、登入成功 / 失敗 / 鎖定紀錄與查詢指令；自動產生自簽憑證，也可使用公司憑證。
 - **操作便利**：結果可選取複製、複製引用、匯出，長條文可收合，歷史提問，字體大小調整。
 
 ## 運作方式與需求
@@ -112,7 +112,7 @@ docker exec -it isms-search python audit_web.py --list-users
 - 密碼至少 10 字元，以 PBKDF2-SHA256（60 萬次）雜湊後存在 `/data/users.json`（權限 0600），不存明文。
 - 同一帳號從同一來源連續登入失敗 8 次後鎖定 30 秒，之後每次加倍，最長 5 分鐘（鎖定期間即使密碼正確也要等）；鎖定只影響被嘗試的那個帳號。登入狀態閒置 8 小時失效（`ISMS_SESSION_HOURS`）。
 - Cookie 設為 HttpOnly、SameSite=Strict，HTTPS 下加 Secure；另有 Host / Origin 檢查、X-Frame-Options 與內容安全政策。
-- 稽核記錄在 `/data/access.log`（每行一筆 JSON）：登入成功與失敗、登出、匯入、刪除、重建索引、帳號異動，以及每次查詢的帳號與模式。**不記錄密碼與提問內容。**
+- 登入成功、失敗、被鎖定都會寫入稽核記錄 `/data/access.log`，見下一節「登入紀錄」。
 
 **建立帳號失敗時**
 
@@ -130,6 +130,58 @@ docker exec -it isms-search python audit_web.py --list-users
 docker run --rm -it -v isms-data:/data isms-search:latest python audit_web.py --add-user admin --role admin
 ```
 
+## 登入紀錄
+
+每次登入嘗試都會寫入 `/data/access.log`（每行一筆 JSON，存在 volume，容器重建後仍在）：
+
+| 事件 | 時機 | 欄位 |
+|---|---|---|
+| `login_ok` | 登入成功 | 時間（含時區）、帳號、來源位址、`ua`（瀏覽器識別）、`host`（連線時使用的網址） |
+| `login_fail` | 帳號或密碼錯誤 | 同上，另有 `reason`：`bad_password`（帳號存在、密碼錯）、`unknown_user`（帳號不存在）、`invalid_input` |
+| `login_locked` | 因連續失敗被鎖定而拒絕的嘗試（連正確密碼也會被擋） | 同上，另有 `retry`（還要等幾秒） |
+| `logout` | 登出 | 時間、帳號、來源位址 |
+| `import` `delete` `reindex` `query` `user_set` `user_deleted` | 匯入、刪除、重建索引、查詢、帳號異動 | 查詢只記帳號與模式，**不記錄提問內容；任何紀錄都不含密碼** |
+
+- `reason` 只寫在紀錄裡給管理員看；回給使用者的訊息一律是「帳號或密碼錯誤」，不會洩漏帳號是否存在。
+- 時間使用容器的時區，映像預設 `TZ=Asia/Taipei`（可用 `-e TZ=...` 修改）。
+- 單檔超過 5 MB 會輪替成 `access.log.1` … `access.log.10`，最多保留 10 份舊檔（約 55 MB）；超過就會刪除最舊的。需要長期保存請定期備份。
+
+查看紀錄（含已輪替的舊檔）：
+
+```
+docker exec isms-search python audit_web.py --show-log                                     # 最後 50 筆
+docker exec isms-search python audit_web.py --show-log --log-event login_fail,login_locked --log-last 200
+docker exec isms-search python audit_web.py --show-log --log-user alice
+docker exec isms-search python audit_web.py --show-log --log-last 0 --log-json > access-export.jsonl   # 全部匯出
+```
+
+### 來源位址：Docker 會把它遮住
+
+紀錄裡的「來源位址」是伺服器看到的連線位址。**在 Mac 或 Windows 上用 Docker（含 Colima）時，所有人的連線都會被轉送，伺服器看到的位址一律是 Docker 閘道（例如 `172.17.0.1`）**，無法從位址分辨是哪個網段、哪台電腦。（Linux 上直接使用 Docker 通常保留真實位址。）這時紀錄仍有時間、帳號、結果、`ua` 與 `host`，但沒有真實來源。要取得真實來源位址，三擇一：
+
+1. **不用 Docker，直接用 Python 執行**（見下方），伺服器直接看到真實位址。
+2. **在主機上放 HAProxy，用 PROXY protocol 轉送**：HAProxy 在主機上接收連線，並在轉給容器前附上真實來源位址（TLS 仍由本服務處理，不需要把憑證交給代理）。
+   ```
+   # haproxy.cfg
+   defaults
+     mode tcp
+     timeout connect 5s
+     timeout client 5m
+     timeout server 5m
+   frontend isms
+     bind *:8765
+     default_backend app
+   backend app
+     server app 127.0.0.1:8766 send-proxy
+
+   # 容器只發佈到本機 8766，並要求 PROXY 標頭
+   docker run -d --name isms-search --restart unless-stopped \
+     -p 127.0.0.1:8766:8765 -e ISMS_PROXY_PROTOCOL=1 -e ISMS_ALLOW_IP_HOSTS=1 \
+     -v isms-data:/data isms-search:latest
+   ```
+   啟用 `ISMS_PROXY_PROTOCOL=1` 後，**每個連線都必須先送 PROXY 標頭，否則直接被拒絕**，所以容器的埠號一定要只發佈給代理（`127.0.0.1`），不能對區網開放，否則任何人都能偽造來源位址。本功能已用程式模擬 PROXY 標頭測試（含偽造與缺少標頭的情況）；**HAProxy 的設定範例沒有實際安裝測試**。
+3. Linux 主機直接使用 Docker，通常不需要額外處理。
+
 ## HTTPS 與憑證
 
 - 預設自動產生自簽憑證（ECDSA P-256，有效 397 天，存在 `/data/tls/`）。到期前 30 天或主機名稱清單改變時，下次啟動自動重新產生。
@@ -140,7 +192,7 @@ docker run --rm -it -v isms-data:/data isms-search:latest python audit_web.py --
 
 只在「已建立帳號、已啟用 HTTPS」之後才這樣做。
 
-1. 發佈埠號改成區網可連：`-p 8765:8765`。
+1. 發佈埠號改成區網可連：`-p 8765:8765`（等於所有網路介面）。
 2. 允許其他電腦連線，依網路選一種（可同時用）：
 
 | 做法 | 設定 | 適用 |
@@ -148,6 +200,20 @@ docker run --rm -it -v isms-data:/data isms-search:latest python audit_web.py --
 | **允許任何 IP**（電腦 IP 由 DHCP 配發、會變動時） | `-e ISMS_ALLOW_IP_HOSTS=1` | 同事輸入電腦目前的 IP，例如 `https://192.168.1.10:8765`。IP 變了不必改設定，告訴同事新的 IP 即可。 |
 | **用電腦名稱連線** | `-e ISMS_ALLOWED_HOSTS=電腦名稱.local -e ISMS_TLS_HOSTS=電腦名稱.local` | `https://電腦名稱.local:8765`。靠 mDNS 解析，Mac、iPhone、Windows 10/11 多半可用；不同網段（VLAN）或網路擋多播封包時會失敗。 |
 | **公司內部 DNS 名稱** | `-e ISMS_ALLOWED_HOSTS=isms.company.local` + 公司憑證 | 請 IT 建立名稱並指向這台電腦。最穩定，也能消除瀏覽器警告。 |
+
+**要讓所有網段都能連、又必須登入、並留下登入紀錄**，完整設定如下（映像預設已強制登入與 HTTPS）：
+
+```
+docker run -d --name isms-search --restart unless-stopped \
+  -p 8765:8765 \
+  -e ISMS_ALLOW_IP_HOSTS=1 \
+  -v isms-data:/data \
+  isms-search:latest
+```
+
+- 本服務本身**沒有來源網段的限制**：只要網路能路由到這台電腦的 8765 埠就能連線；沒有帳號密碼就進不去。能不能跨網段連到，取決於公司的路由與防火牆（以及這台電腦的系統防火牆），這部分不是本服務能控制的。
+- 沒有登入的人只看得到登入頁；所有登入成功、失敗與鎖定都會寫入紀錄，見「登入紀錄」。
+- 用 Docker 時紀錄的來源位址會是 Docker 閘道，看不出是哪個網段，請見「登入紀錄」的處理方式。
 
 「允許任何 IP」是安全的：伺服器檢查連線網址的主機部分，是為了防止攻擊者用自己的網域指向你的電腦（DNS rebinding）。IP 位址不是網域名稱，這種攻擊用不上，所以放行；主機名稱仍須在名單內。這個選項只在已啟用登入時生效。
 
@@ -165,6 +231,8 @@ docker run --rm -it -v isms-data:/data isms-search:latest python audit_web.py --
 | `ISMS_TLS_CERT` / `ISMS_TLS_KEY` / `ISMS_TLS_HOSTS` | — | 自備憑證、自簽憑證要包含的名稱 |
 | `ISMS_ALLOWED_HOSTS` / `ISMS_ALLOW_IP_HOSTS` | — | 允許的連線網址名稱 / 允許任何 IP |
 | `ISMS_SESSION_HOURS` | `8` | 登入閒置逾時（小時） |
+| `ISMS_PROXY_PROTOCOL` | `0` | 設 `1` 後從 PROXY protocol 標頭取得真實來源位址（需搭配 HAProxy，見「登入紀錄」） |
+| `TZ` | `Asia/Taipei`（映像內） | 容器時區，影響稽核記錄的時間 |
 | `ISMS_OCR_LANG` / `ISMS_OCR_DPI` / `ISMS_OCR_MAX_PAGES` / `ISMS_TESSERACT` | `chi_tra+eng` / `300` / `150` / 自動尋找 | OCR 設定 |
 | `ISMS_EXCEL_MAX_ROWS` | `5000` | 每個 Excel 檔最多匯入列數 |
 | `MAX_VECTOR_DISTANCE` / `MAX_VECTOR_DISTANCE_FORWARD` | `0.89` / `1.03` | 「程序書沒有寫這件事」的判斷門檻（反向 / 正向），依單一文件校準，換文件集後可能需要調整 |
@@ -220,7 +288,7 @@ python3 audit_web.py --require-auth                         # 即使還沒有帳
 - **Ollama 本身不需要登入**：Linux 上為了讓容器連線，把 Ollama 設成監聽 `0.0.0.0` 後，區網內任何人都能直接呼叫模型。請用防火牆只允許 Docker 網段連入。
 - **匯入的內容會成為模型的參考資料**：只有管理員能匯入，但惡意或被竄改的文件可能夾帶指示、影響判定結果（提示注入）。請只匯入可信來源的文件；PDF、Word、Excel 由 pdfium、openpyxl 等函式庫解析，來路不明的檔案請先掃毒。
 - **登入失敗鎖定的限制**：鎖定以「來源位址 + 帳號」為單位，只影響被嘗試的帳號，不會讓其他人無法登入。但經 Docker 轉送後，伺服器看到的來源位址都是 Docker 閘道（實測為 `172.17.0.1`），所以有人對某個帳號（例如 `admin`）反覆輸入錯誤密碼，該帳號會被鎖住數分鐘，真正的使用者要等鎖定結束，或由管理員重新啟動容器解除（重啟也會登出所有人）。鎖定只防暴力猜密碼，無法防止用大量不同帳號試少數常見密碼；請維持密碼長度與複雜度要求，並只讓可信的內部網路連到本服務。
-- **稽核記錄**：`access.log` 超過 5 MB 會輪替成 `access.log.1`，只保留一份舊檔；需要長期保存請自行備份。
+- **稽核記錄**：保留最近約 55 MB（10 份輪替檔），更舊的會被刪除，需要長期保存請定期匯出；Docker 下看不到真實來源位址，見「登入紀錄」。
 - **更新**：`requirements.txt` 沒有鎖定套件版本，基底映像也會更新；請定期重新建置並掃描映像。容器以非 root 使用者（uid 10001）執行。
 
 ## 已知限制

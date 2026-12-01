@@ -9,7 +9,8 @@ ENV PYTHONUNBUFFERED=1 \
     AUDIT_BASE_DIR=/data \
     OLLAMA_HOST_URL=http://host.docker.internal:11434 \
     ISMS_HTTPS=1 \
-    ISMS_REQUIRE_AUTH=1
+    ISMS_REQUIRE_AUTH=1 \
+    TZ=Asia/Taipei
 
 # OCR:掃描版 PDF 需要 Tesseract 與繁體中文語言包
 RUN apt-get update \

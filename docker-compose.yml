@@ -10,10 +10,12 @@ services:
       OLLAMA_HOST_URL: "http://host.docker.internal:11434"
       ISMS_HTTPS: "1"                 # 啟用 HTTPS (沒有提供憑證時自動產生自簽憑證)
       ISMS_REQUIRE_AUTH: "1"          # 強制登入
+      TZ: "Asia/Taipei"               # 稽核記錄的時區
       # --- 區網使用時才需要 (同時要把上面 ports 改成 "8765:8765") ---
       # ISMS_ALLOW_IP_HOSTS: "1"                       # 允許用任何 IP 連線 (電腦 IP 會變動時用這個)
       # ISMS_ALLOWED_HOSTS: "電腦名稱.local"             # 允許用名稱連線 (逗號分隔)
       # ISMS_TLS_HOSTS: "電腦名稱.local"                 # 自簽憑證要包含的名稱
+      # ISMS_PROXY_PROTOCOL: "1"                      # 前面有 HAProxy (send-proxy) 時,記錄真實來源位址;此時 ports 要改成 127.0.0.1:8766:8765,見 README「登入紀錄」
       # --- 使用公司簽發的憑證 (放在 ./data/tls/ 下) ---
       # ISMS_TLS_CERT: "/data/tls/company.crt"
       # ISMS_TLS_KEY: "/data/tls/company.key"
