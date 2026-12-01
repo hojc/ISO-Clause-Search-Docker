@@ -3,3 +3,6 @@ chromadb
 cryptography
 pypdfium2
 pillow
+openpyxl
+defusedxml
+xlrd

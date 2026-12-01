@@ -97,7 +97,7 @@ SYNONYM_MAP = {
 # ---------- v11:程序書前處理與條款階層 ----------
 NOISE_LINE_RE = re.compile(r'^(?:文件名稱.*|版次文件編號.*|頁次\s*\d+\s*/\s*\d+|文件版本控制表|目錄)$')
 NUM_RE = re.compile(r'^(\d+(?:\.\d+)*)\.?\s*(?=[\u4e00-\u9fffA-Za-z（(「])')
-CLAUSE_REF_RE = re.compile(r'(?<![\d.\-])(\d+(?:\.\d+){1,5})(?![\d]|\.\d)')
+CLAUSE_REF_RE = re.compile(r'(?<![\dA-Za-z.\-])((?:[A-Za-z]{1,3}\.)?\d+(?:\.\d+){1,5})(?![\d]|\.\d)')
 END_PUNCT = tuple("。；：:;！？!?）)」")
 CJK_RUN_RE = re.compile(r'[\u4e00-\u9fff]+')
 ASCII_TOK_RE = re.compile(r'[A-Za-z][A-Za-z0-9\-/]+|\d+(?:\.\d+)+')
@@ -232,7 +232,7 @@ def split_doc(doc):
 import zipfile
 import xml.etree.ElementTree as ET
 
-SUPPORTED_EXTS = (".md", ".txt", ".docx", ".pdf")
+SUPPORTED_EXTS = (".md", ".txt", ".docx", ".pdf", ".xlsx", ".xlsm", ".xls")
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _DOCX_XML_LIMIT = 60 * 1024 * 1024      # 解壓後單一 XML 上限,防止壓縮炸彈
 
@@ -633,9 +633,221 @@ def read_pdf_cached(path, info=None):
     return text
 
 
+# ---------- Excel (.xlsx / .xlsm / .xls):每一列資料變成一個可檢索的區塊 ----------
+import datetime as _dt
+
+EXCEL_EXTS = (".xlsx", ".xlsm", ".xls")
+EXCEL_MAX_ROWS = int(os.environ.get("ISMS_EXCEL_MAX_ROWS", "5000"))     # 每個檔案最多匯入幾列資料
+EXCEL_MAX_COLS = 60
+_ID_RE = re.compile(r'^(?:[A-Za-z]{1,6}[-.]?)?\d+(?:[.\-]\d+)*\.?$')
+_ID_HEADER_RE = re.compile(r'編號|項次|條款|條文|控制|代號|序號|ID|No\.?|Ref|Control', re.IGNORECASE)
+_NUM_CELL_RE = re.compile(r'^[\d,.\-+%/: ]+$')
+
+
+def _col_letter(n):
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _cell_text(v, fmt=""):
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "是" if v else "否"
+    if isinstance(v, _dt.datetime):
+        return v.strftime("%Y-%m-%d") if (v.hour, v.minute, v.second) == (0, 0, 0) else v.strftime("%Y-%m-%d %H:%M")
+    if isinstance(v, _dt.date):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, _dt.time):
+        return v.strftime("%H:%M")
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and v != v:
+            return ""
+        if fmt and "%" in str(fmt):
+            return f"{v * 100:.10g}%"
+        return str(int(v)) if float(v).is_integer() else f"{v:.10g}"
+    return re.sub(r'\s*[\r\n]+\s*', ' ', str(v)).strip()
+
+
+def _xlsx_sheets(path):
+    try:
+        import openpyxl
+        from openpyxl.utils.exceptions import InvalidFileException
+    except ImportError:
+        raise ValueError("缺少 openpyxl 套件,無法讀取 Excel (pip install openpyxl defusedxml)")
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=os.path.getsize(path) > 15 * 1024 * 1024)
+    except (zipfile.BadZipFile, InvalidFileException, KeyError, OSError):
+        raise ValueError("不是有效的 Excel 檔 (若有密碼保護,請先在 Excel 解除保護後再匯入)")
+    out = []
+    try:
+        for ws in wb.worksheets:
+            if getattr(ws, "sheet_state", "visible") != "visible":
+                continue                                            # 隱藏的工作表不匯入
+            fill = {}
+            if not getattr(wb, "read_only", False):                  # 垂直合併儲存格:把值往下補,分類欄才不會只剩第一列有字
+                for rng in ws.merged_cells.ranges:
+                    if rng.max_row > rng.min_row:
+                        v = ws.cell(rng.min_row, rng.min_col).value
+                        for r in range(rng.min_row + 1, min(rng.max_row, rng.min_row + 2000) + 1):
+                            fill[(r, rng.min_col)] = v
+            rows, empty_run = [], 0
+            max_row = min(ws.max_row or 0, 60000) or None
+            for r_i, row in enumerate(ws.iter_rows(min_row=1, max_row=max_row, max_col=EXCEL_MAX_COLS), start=1):
+                vals = []
+                for c_i, c in enumerate(row, start=1):
+                    v = fill.get((r_i, c_i), getattr(c, "value", None))
+                    vals.append(_cell_text(v, getattr(c, "number_format", "")))
+                if any(vals):
+                    rows.append((r_i, vals)); empty_run = 0
+                else:
+                    empty_run += 1
+                    if empty_run >= 300 and rows:                      # 格式延伸到很下面但沒有資料時提早結束
+                        break
+            out.append({"name": ws.title, "rows": rows})
+    finally:
+        wb.close()
+    return out
+
+
+def _xls_sheets(path):
+    try:
+        import xlrd
+    except ImportError:
+        raise ValueError("缺少 xlrd 套件,無法讀取舊版 .xls (pip install xlrd)")
+    try:
+        try:
+            book = xlrd.open_workbook(path, formatting_info=True)
+        except NotImplementedError:
+            book = xlrd.open_workbook(path)
+    except xlrd.XLRDError as e:
+        if "crypt" in str(e).lower() or "password" in str(e).lower():
+            raise ValueError("Excel 有密碼保護,請先解除後再匯入")
+        raise ValueError(f"無法開啟 Excel:{e}")
+    out = []
+    for sh in book.sheets():
+        if getattr(sh, "visibility", 0) != 0:
+            continue
+        fill = {}
+        for rlo, rhi, clo, chi in getattr(sh, "merged_cells", []) or []:
+            if rhi - rlo > 1:
+                for r in range(rlo + 1, min(rhi, rlo + 2000)):
+                    fill[(r, clo)] = (rlo, clo)
+        rows = []
+        for r in range(min(sh.nrows, 60000)):
+            vals = []
+            for c in range(min(sh.ncols, EXCEL_MAX_COLS)):
+                rr, cc = fill.get((r, c), (r, c))
+                t, v = sh.cell_type(rr, cc), sh.cell_value(rr, cc)
+                if t == xlrd.XL_CELL_DATE:
+                    try:
+                        v = xlrd.xldate.xldate_as_datetime(v, book.datemode)
+                    except Exception:
+                        pass
+                elif t == xlrd.XL_CELL_BOOLEAN:
+                    v = bool(v)
+                elif t in (xlrd.XL_CELL_ERROR, xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                    v = None
+                vals.append(_cell_text(v))
+            if any(vals):
+                rows.append((r + 1, vals))
+        out.append({"name": sh.name, "rows": rows})
+    book.release_resources()
+    return out
+
+
+def _dedupe_join(cells):
+    out = []
+    for c in cells:
+        if c and (not out or out[-1] != c):
+            out.append(c)
+    return "　".join(out)
+
+
+def _parse_sheet(name, rows, budget):
+    """把一張工作表拆成:表頭上方的說明文字 (preamble) 與逐列資料 (records)。"""
+    rows = [(n, [c.strip() for c in r]) for n, r in rows if any(c.strip() for c in r)]
+    if not rows:
+        return None
+    cand = rows[:15]
+    counts = [sum(1 for c in r if c) for _, r in cand]
+    mx = max(counts)
+    hdr = None
+    for k, (_, r) in enumerate(cand):                              # 表頭 = 前 15 列中第一個「欄位夠多、而且都是文字」的列
+        vals = [c for c in r if c]
+        if counts[k] >= 2 and counts[k] >= 0.6 * mx and \
+                sum(1 for c in vals if not _NUM_CELL_RE.match(c)) / len(vals) >= 0.8:
+            hdr = k
+            break
+    if hdr is None:                                                # 找不到表頭:當成一般文字
+        return {"name": name, "preamble": [_dedupe_join(r) for _, r in rows[:budget]], "records": [], "cut": len(rows) > budget}
+    preamble = [_dedupe_join(r) for _, r in rows[:hdr]]
+    header_row, body = rows[hdr][1], rows[hdr + 1:]
+    width = max(len(r) for _, r in rows[hdr:])
+    names, seen = [], collections.Counter()
+    for ci in range(width):
+        h = re.sub(r'\s+', ' ', header_row[ci] if ci < len(header_row) else "").strip() or f"欄{_col_letter(ci + 1)}"
+        seen[h] += 1
+        names.append(h if seen[h] == 1 else f"{h}({seen[h]})")
+
+    idcol, id_is_ref = None, False                                 # 編號欄:表頭像編號、而且內容像 A.5.1 / R-001 這種格式
+    for ci in range(min(width, 8)):
+        vals = [r[ci] for _, r in body if ci < len(r) and r[ci]]
+        if len(vals) >= 2:
+            ratio = sum(1 for v in vals if _ID_RE.match(v)) / len(vals)
+            if ratio >= 0.5 and (_ID_HEADER_RE.search(names[ci]) or (ci == 0 and ratio >= 0.7)):
+                idcol = ci
+                id_is_ref = any(("." in v or "-" in v) and _ID_RE.match(v) for v in vals)   # 純流水號 1,2,3 不當成條號
+                break
+    n_single = sum(1 for _, r in body if sum(1 for c in r if c) == 1)
+    use_sections = n_single < 0.5 * max(1, len(body))
+    records, section, cut = [], "", False
+    for idx, (n, r) in enumerate(body):
+        cells = [(ci, c) for ci, c in enumerate(r) if c]
+        if use_sections and len(cells) == 1 and idx + 1 < len(body) and sum(1 for c in body[idx + 1][1] if c) >= 2:
+            section = cells[0][1]                                  # 只有一格有字的列 = 分類標題,套用到後面的資料列
+            continue
+        rid = ""
+        if idcol is not None and id_is_ref and idcol < len(r) and _ID_RE.match(r[idcol] or ""):
+            rid = r[idcol].rstrip(".")
+        records.append({"row": n, "id": rid, "section": section,
+                        "pairs": [[names[ci] if ci < len(names) else f"欄{_col_letter(ci + 1)}", c] for ci, c in cells]})
+        if len(records) >= budget:
+            cut = idx + 1 < len(body)
+            break
+    return {"name": name, "preamble": preamble, "records": records, "cut": cut}
+
+
+def excel_to_json(path, info=None):
+    """讀 Excel,回傳 JSON 字串 (給 _chunk_excel 使用)。info 會被填入 sheets / rows / notes。"""
+    info = info if info is not None else {}
+    raw = _xls_sheets(path) if path.lower().endswith(".xls") else _xlsx_sheets(path)
+    budget, sheets, total, notes = EXCEL_MAX_ROWS, [], 0, []
+    for sh in raw:
+        parsed = _parse_sheet(sh["name"], sh["rows"], max(0, budget - total))
+        if not parsed:
+            continue
+        total += len(parsed["records"]) + len(parsed["preamble"] if not parsed["records"] else [])
+        sheets.append(parsed)
+        if parsed.get("cut") or total >= budget:
+            notes.append(f"資料超過上限 {budget} 列,工作表「{parsed['name']}」之後的內容未匯入 (可用 ISMS_EXCEL_MAX_ROWS 調整)")
+            break
+    if not sheets:
+        raise ValueError("Excel 裡沒有可匯入的資料 (空白、或工作表都被隱藏)")
+    n_rec = sum(len(s["records"]) for s in sheets)
+    notes.insert(0, f"ℹ️ Excel:{len(sheets)} 個工作表、{n_rec} 列資料,每一列是一個檢索區塊,欄位標題會一起帶入")
+    info.update(sheets=len(sheets), rows=n_rec, notes=info.get("notes", []) + notes)
+    return json.dumps({"sheets": sheets}, ensure_ascii=False)
+
+
 def read_text_file(path, info=None):
-    """依副檔名讀取:.pdf 讀文字層或 OCR;.docx 轉文字;其餘依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
+    """依副檔名讀取:.xlsx/.xls 轉成列資料 JSON;.pdf 讀文字層或 OCR;.docx 轉文字;其餘依序嘗試常見編碼 (台灣環境常見 Big5/CP950)。"""
     low = path.lower()
+    if low.endswith(EXCEL_EXTS):
+        return excel_to_json(path, info)
     if low.endswith(".pdf"):
         return read_pdf_cached(path, info)
     if low.endswith(".docx"):
@@ -772,12 +984,48 @@ class AuditComplianceSystem:
             return []
         return sorted(f for f in os.listdir(DOCS_DIR) if f.lower().endswith(SUPPORTED_EXTS) and not f.startswith(('~$', '.')))
 
+    @staticmethod
+    def _doc_identity(filename):
+        stem = re.sub(r'\.(txt|md|docx|pdf|xlsx|xlsm|xls)$', '', filename, flags=re.IGNORECASE)
+        code_m = DOC_CODE_RE.search(filename)
+        if code_m:
+            doc_code = code_m.group(0).upper()
+            clean = re.sub(r'^\[?(ISMS-\d+-\d+)\]?[\s_]*(?:\1[\s_]*)?', '', stem, flags=re.IGNORECASE)
+            display_name = f"{doc_code} {clean.strip()}".strip()
+        else:
+            doc_code, display_name = "UNKNOWN", stem.strip()
+        return doc_code, display_name, (doc_code[:6] if "ISMS" in doc_code else "UNKNOWN")
+
+    def _chunk_excel(self, content, filename):
+        """Excel:每一列資料一個區塊,內容是『欄位標題：值』;表頭上方的說明文字另成一塊。"""
+        doc_code, display_name, doc_category = self._doc_identity(filename)
+        out = []
+
+        def add(no, path, body, kind):
+            head = (f"【文件名稱】\n{display_name}\n" + (f"【條款】{no}\n" if no else "") +
+                    f"【章節路徑】{path}\n{CLAUSE_MARK}\n")
+            for piece in split_long(body):
+                out.append({"text": head + piece, "doc_code": doc_code, "doc_category": doc_category,
+                            "clause_no": no, "path": path, "kind": kind})
+        for sh in json.loads(content)["sheets"]:
+            sheet = f"工作表「{sh['name']}」"
+            if sh["preamble"]:
+                text = "\n".join(sh["preamble"])
+                for i in range(0, len(text), MAX_CHUNK_CHARS * 2):          # 沒有表頭的工作表當一般文字,每塊約 1600 字
+                    add("", sheet, text[i:i + MAX_CHUNK_CHARS * 2], "leaf")
+            for r in sh["records"]:
+                path = sheet + (f" > {r['section']}" if r["section"] else "") + f" > 第 {r['row']} 列"
+                add(r["id"], path, "\n".join(f"{h}：{v}" for h, v in r["pairs"]), "row")
+        return out
+
     def _chunk_and_format(self, text, filename):
         """優先用條款階層切塊;文件沒有條號結構時退回 v10 的切法。"""
+        if filename.lower().endswith(EXCEL_EXTS):
+            return self._chunk_excel(text, filename)
         nodes = parse_clauses(preprocess_md(text))
         if not nodes:
             return self._chunk_legacy(text, filename)
-        stem = re.sub(r'\.(txt|md|docx|pdf)$', '', filename, flags=re.IGNORECASE)
+        stem = re.sub(r'\.(txt|md|docx|pdf|xlsx|xlsm|xls)$', '', filename, flags=re.IGNORECASE)
         code_m = DOC_CODE_RE.search(filename)
         if code_m:
             doc_code = code_m.group(0).upper()
@@ -807,7 +1055,7 @@ class AuditComplianceSystem:
         return out
 
     def _chunk_legacy(self, text, filename):
-        stem = re.sub(r'\.(txt|md|docx|pdf)$', '', filename, flags=re.IGNORECASE)
+        stem = re.sub(r'\.(txt|md|docx|pdf|xlsx|xlsm|xls)$', '', filename, flags=re.IGNORECASE)
         code_m = DOC_CODE_RE.search(filename)
         if code_m:
             doc_code = code_m.group(0).upper()
@@ -911,6 +1159,8 @@ class AuditComplianceSystem:
         if info.get("ocr_pages"):
             ocr = (f"\n　⚠️ 此 PDF 有 {info['ocr_pages']} / {info.get('pages', '?')} 頁是掃描影像,已用 OCR 辨識,"
                    "可能有錯字或條號誤判,請抽查條文;重要文件建議改匯入 .docx 或 .md。")
+        for note in info.get("notes", []):
+            ocr += f"\n　{note if note.startswith(('ℹ', '⚠')) else '⚠️ ' + note}"
         if n:
             return f"✅ 成功匯入並建立索引:{filename} ({n} 個區塊){dup}{ocr}"
         return (f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}(請確認條文有編號,例如 1. 目的、4.7.1)"
@@ -1084,11 +1334,11 @@ class AuditComplianceSystem:
             add_ranks([corpus[i]["id"] for i in order])
 
         # 路徑 3:問句直接點名條號 (如「4.7.1 怎麼規定」)
-        refs = set(CLAUSE_REF_RE.findall(query))
+        refs = {x.upper() for x in CLAUSE_REF_RE.findall(query)}
         by_id = {r["id"]: r for r in corpus}
         if refs:
             for r in corpus:
-                if r["meta"].get("clause_no") in refs and (not doc_code or r["meta"].get("doc_code") == doc_code):
+                if (r["meta"].get("clause_no") or "").upper() in refs and (not doc_code or r["meta"].get("doc_code") == doc_code):
                     score[r["id"]] = score.get(r["id"], 0.0) + 0.05
 
         # 微調:完整片語命中、頻率類問題、目的/範圍類條文降權

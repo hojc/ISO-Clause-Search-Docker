@@ -90,11 +90,11 @@ dialog select{width:100%}
   <h1>🛡️ ISMS 程序書條文檢索與合規查核</h1>
   <span id="olChip" class="chip">偵測中…</span><label>模型</label><select id="model"></select>
   <span id="userChip" class="chip" hidden></span><button class="btn ghost" id="bLogout" hidden>登出</button>
-  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx / .pdf 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
-  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf">📁 匯入資料夾</button>
+  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx / .pdf / .xlsx / .xls 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
+  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf / .xlsx / .xls">📁 匯入資料夾</button>
   <button class="btn ghost" id="bDelete">🗑 刪除</button>
   <button class="btn ghost" id="bReindex">⚙ 重建索引</button>
-  <input type="file" id="file" accept=".md,.txt,.docx,.pdf" multiple hidden>
+  <input type="file" id="file" accept=".md,.txt,.docx,.pdf,.xlsx,.xlsm,.xls" multiple hidden>
   <input type="file" id="dir" webkitdirectory multiple hidden>
 </header>
 
@@ -137,7 +137,7 @@ dialog select{width:100%}
 
 <footer><span id="stat">系統就緒。</span><span id="docs"></span></footer>
 <div id="toast"></div>
-<div id="drop" hidden>📥 放開以匯入程序書（.md / .txt / .docx / .pdf，可多個）</div>
+<div id="drop" hidden>📥 放開以匯入程序書（.md / .txt / .docx / .pdf / .xlsx / .xls，可多個）</div>
 
 <dialog id="dlgDel">
   <h3>刪除程序書</h3>
@@ -389,8 +389,8 @@ function b64(buf){ let bin=''; for(let i=0;i<buf.length;i+=0x8000) bin+=String.f
 const MAX_FILE=50*1024*1024, BATCH_BYTES=40*1024*1024;
 async function importFiles(fileList){
   const all=[...fileList]; if(!all.length) return;
-  let ok=all.filter(f=>/\.(md|txt|docx|pdf)$/i.test(f.name)); const skipped=all.length-ok.length;
-  if(!ok.length){ toast('⚠️ 沒有 .md / .txt / .docx / .pdf 檔案'); return; }
+  let ok=all.filter(f=>/\.(md|txt|docx|pdf|xlsx|xlsm|xls)$/i.test(f.name) && !/^(~\$|\.)/.test(f.name)); const skipped=all.length-ok.length;
+  if(!ok.length){ toast('⚠️ 沒有可匯入的檔案 (支援 .md .txt .docx .pdf .xlsx .xls)'); return; }
   const big=ok.filter(f=>f.size>MAX_FILE); ok=ok.filter(f=>f.size<=MAX_FILE);
   const agg={done:big.length, total:ok.length+big.length,
              results:big.map(f=>({name:f.name, ok:false, msg:'略過:單檔超過 50 MB'}))};

@@ -353,8 +353,12 @@ class Handler(BaseHTTPRequestHandler):
         accepted, rejected, total = {}, [], 0
         for f in files:
             name = os.path.basename(str(f.get("filename", "")).replace("\\", "/"))
+            if name.startswith(("~$", ".")):
+                rejected.append({"name": name, "ok": False, "msg": "略過:Office 暫存檔 / 隱藏檔"})
+                continue
             if not name.lower().endswith(core.SUPPORTED_EXTS):
-                rejected.append({"name": name or "(無檔名)", "ok": False, "msg": "略過:只支援 .md / .txt / .docx / .pdf(舊版 .doc 請先另存為 .docx)"})
+                rejected.append({"name": name or "(無檔名)", "ok": False,
+                                 "msg": "略過:只支援 .md / .txt / .docx / .pdf / .xlsx / .xlsm / .xls(舊版 .doc 請先另存為 .docx)"})
                 continue
             try:
                 raw = base64.b64decode(f.get("content", ""), validate=True)
