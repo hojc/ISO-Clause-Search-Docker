@@ -1,8 +1,12 @@
 # ISO Clause Search Docker
 
-在自己的電腦上，用本機 Ollama（llama3.1 / llama3.2 與 bge-m3）檢索 ISMS 程序書條文，並判定稽核情境是否合規的網頁服務。以 Docker 打包，程序書與索引都留在本機，不會上傳到網路。
+提醒：標準程序書禁止上傳雲端AI！ISO Standard DO NOT UPLOAD the Cloud AI！
+
+在自己的電腦上，用本機 Ollama（llama3.1 與 bge-m3）檢索 ISMS 程序書條文，並判定稽核情境是否合規的網頁服務。以 Docker 打包，程序書與索引都留在本機，不會上傳到網路。
 
 > 本專案只含程式，**不含任何程序書內容與模型**。請自行匯入你的文件，並自行安裝 Ollama 與模型。
+
+<img width="1467" height="706" alt="image" src="https://github.com/user-attachments/assets/072eedda-b146-421a-bc29-3c818d89a5f7" />
 
 ## 功能
 
@@ -17,7 +21,7 @@
 ## 運作方式與需求
 
 ```
-瀏覽器 ──HTTPS──▶ 容器內的網頁服務（本專案） ──▶ 本機 Ollama（llama3.1 / llama3.2、bge-m3）
+瀏覽器 ──HTTPS──▶ 容器內的網頁服務（本專案） ──▶ 本機 Ollama（llama3.1、bge-m3）
                          └─ 程序書、索引、帳號、憑證、稽核記錄：存在 /data（Docker volume）
 ```
 
@@ -25,8 +29,9 @@
 - 本機已安裝並啟動 [Ollama](https://ollama.com/)，並下載嵌入模型與至少一個對話模型：
   ```
   ollama pull bge-m3
-  ollama pull llama3.1      # 或 llama3.2
+  ollama pull llama3.1
   ```
+  本專案以 llama3.1 調校與測試。畫面上的模型下拉選單會列出 Ollama 已安裝的所有對話模型，也可選用其他模型（例如 llama3.2），但未針對它們調校。
 
 ## 快速開始
 
