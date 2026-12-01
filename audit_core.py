@@ -51,7 +51,7 @@ EMBED_MODEL = os.environ.get("EMBED_MODEL", "bge-m3")
 OLLAMA_EMBED_URL = OLLAMA_BASE + "/api/embed"
 # 集合名稱含嵌入模型名,換模型時不會與舊索引的向量維度衝突 (需重建索引)
 COLLECTION_NAME = "isms_v11_" + re.sub(r'\W+', '_', EMBED_MODEL)
-USE_QUERY_REWRITE = os.environ.get("QUERY_REWRITE", "0") == "1"   # 以 LLM 改寫查詢,預設關閉:實測在單份程序書上反而降低排序 (見 eval_retrieval.py)
+USE_QUERY_REWRITE = os.environ.get("QUERY_REWRITE", "0") == "1"   # 以 LLM 改寫查詢,預設關閉:實測在單份程序書上反而降低排序
 SECTION_MAX_CHARS = 1200       # 「整節」區塊的字數上限
 RRF_K = 60
 
