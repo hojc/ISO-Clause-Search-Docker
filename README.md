@@ -14,7 +14,7 @@
 
 | 版本 | 位置 | 說明 |
 |---|---|---|
-| **v2.0.1**（目前，本頁說明的版本） | `main` 分支、標籤 `v2.0.1`（初版標籤 `v2.0`） | 匯入 `.md` `.txt` `.docx` `.pdf`（含 OCR）`.xlsx` `.xls`；登入、HTTPS；可開放區網 |
+| **v2.1.0**（目前，本頁說明的版本） | `main` 分支、標籤 `v2.1.0`（先前標籤 `v2.0`、`v2.0.1`） | 匯入 `.md` `.txt` `.docx` `.pdf`（含 OCR）`.xlsx` `.xls`；登入、HTTPS、完整登入紀錄；可開放區網；管理員可在畫面查看連線設定 |
 | **v1.0**（原版） | [`v1-original` 分支](https://github.com/hojc/ISO-Clause-Search-Docker/tree/v1-original)、標籤 `v1.0` | 只支援 `.md` `.txt`；只限本機、HTTP、不需登入 |
 
 兩版的檢索與判定核心相同，資料卷可互通。差異、升級步驟、以及「讓 v2.0 表現得像 v1.0」的啟動方式，請看 **[VERSIONS.md](VERSIONS.md)**。
