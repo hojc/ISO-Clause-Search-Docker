@@ -94,6 +94,22 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h3{margin:0 0 12px}
 dialog .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
 dialog select{width:100%}
+dialog input[type=text],dialog input[type=password],dialog input[type=search]{width:100%;padding:7px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit}
+dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;color:var(--sub)}
+.chklist{max-height:50vh;overflow:auto;border:1px solid var(--line);border-radius:8px;margin-top:8px}
+.chklist .fh{background:var(--soft);padding:5px 10px;font-weight:700;font-size:13px;display:flex;gap:8px;align-items:center;position:sticky;top:0}
+.chklist .it{padding:4px 10px 4px 28px;font-size:13px;display:flex;gap:8px;align-items:flex-start;border-top:1px solid var(--line);word-break:break-all}
+.chklist label{cursor:pointer;display:flex;gap:8px;align-items:flex-start;flex:1}
+.chklist .cnt{margin-left:auto;color:var(--sub);font-weight:400;font-size:12px;white-space:nowrap}
+.dtools{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.dtools .sub{flex:1}
+.ut{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+.ut th{color:var(--sub);text-align:left;font-size:12px;padding:4px 8px;border-bottom:1px solid var(--line)}
+.ut td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+.ut select{width:auto;padding:3px 8px}
+.ut .acts{display:flex;gap:6px;justify-content:flex-end}
+.btn.dangerm{background:#fee2e2;color:#991b1b;padding:3px 10px;font-size:12px}
+.errline{color:var(--bad);font-size:13px;font-weight:600;margin-top:8px;min-height:1em}
 </style>
 </head>
 <body>
@@ -105,6 +121,7 @@ dialog select{width:100%}
   <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf / .xlsx / .xls">📁 匯入資料夾</button>
   <button class="btn ghost" id="bDelete">🗑 刪除</button>
   <button class="btn ghost" id="bReindex">⚙ 重建索引</button>
+  <button class="btn ghost" id="bUsers" hidden title="新增、刪除、調整使用者">👥 使用者管理</button>
   <button class="btn ghost" id="bSettings" title="查看目前的連線、登入與網路設定">🌐 連線設定</button>
   <input type="file" id="file" accept=".md,.txt,.docx,.pdf,.xlsx,.xlsm,.xls" multiple hidden>
   <input type="file" id="dir" webkitdirectory multiple hidden>
@@ -120,6 +137,7 @@ dialog select{width:100%}
     <span class="sub">💡 範例</span>
     <select id="examples"><option>載入中…</option></select>
     <select id="hist" style="flex:0 0 190px"><option value="">🕘 歷史提問</option></select>
+    <button class="btn mini" id="bScope" hidden title="選擇要用哪些目錄的文件來檢索">📚 檢索範圍：全部</button>
   </div>
   <div class="inwrap">
     <textarea id="q" placeholder="輸入主題或問題，例如：政策多久要檢討一次　（Enter 送出 · Shift+Enter 換行）"></textarea>
@@ -151,11 +169,55 @@ dialog select{width:100%}
 <div id="toast"></div>
 <div id="drop" hidden>📥 放開以匯入程序書（.md / .txt / .docx / .pdf / .xlsx / .xls，可多個）</div>
 
-<dialog id="dlgDel">
-  <h3>刪除程序書</h3>
-  <div class="sub" style="margin-bottom:8px">原始檔與索引都會刪除，無法復原。</div>
-  <select id="delSel"></select>
-  <div class="btns"><button class="btn" id="delCancel">取消</button><button class="btn stop" id="delOk">確定刪除</button></div>
+<dialog id="dlgDel" style="width:min(640px,94vw)">
+  <h3>🗑 刪除程序書（可複選）</h3>
+  <div class="sub">勾選要刪除的文件，可一次刪除多份。原始檔與索引都會刪除，無法復原；刪空的子目錄會一併移除。</div>
+  <input type="search" id="delFilter" placeholder="輸入關鍵字篩選文件或目錄" style="margin-top:8px">
+  <div class="dtools">
+    <button class="btn mini" id="delAll">全選（目前篩選結果）</button>
+    <button class="btn mini" id="delNone">全不選</button>
+    <span class="sub" id="delCount">已選 0 份</span>
+  </div>
+  <div class="chklist" id="delList"></div>
+  <div class="btns"><button class="btn" id="delCancel">取消</button><button class="btn stop" id="delOk" disabled>刪除所選</button></div>
+</dialog>
+<dialog id="dlgScope" style="width:min(520px,94vw)">
+  <h3>📚 檢索範圍</h3>
+  <div class="sub">勾選要拿來檢索的目錄，可複選，結果只會引用勾選目錄內的文件。勾選上層目錄會一併勾選其子目錄。全部取消或全部勾選，等於檢索全部。</div>
+  <div class="dtools"><button class="btn mini" id="scAll">全選</button><button class="btn mini" id="scNone">全不選（= 全部）</button><span class="sub" id="scCount"></span></div>
+  <div class="chklist" id="scList"></div>
+  <div class="btns"><button class="btn" id="scCancel">取消</button><button class="btn primary" style="padding:7px 18px;font-size:14px" id="scOk">套用</button></div>
+</dialog>
+<dialog id="dlgImp" style="width:min(520px,94vw)">
+  <h3>📥 匯入程序書</h3>
+  <label class="fl" for="impFolder">匯入到目錄（留空 = 根目錄；可輸入新目錄名稱，用 / 分層，最多 3 層）</label>
+  <input type="text" id="impFolder" list="impFolderList" placeholder="例如：資訊部 或 人資/管理" autocomplete="off">
+  <datalist id="impFolderList"></datalist>
+  <label style="display:flex;gap:8px;margin-top:12px;font-size:13px"><input type="checkbox" id="impKeep" checked>匯入資料夾時保留其中的子目錄結構</label>
+  <div class="sub" style="margin-top:8px">支援 .md .txt .docx .pdf .xlsx .xls。同一目錄內同名的文件會被更新；不同目錄的同名文件各自保留。</div>
+  <div class="errline" id="impErr"></div>
+  <div class="btns"><button class="btn" id="impCancel">取消</button><button class="btn primary" style="padding:7px 16px;font-size:14px" id="impPickFiles">選擇檔案…</button><button class="btn primary" style="padding:7px 16px;font-size:14px" id="impPickDir">選擇資料夾…</button></div>
+</dialog>
+<dialog id="dlgUsers" style="width:min(760px,96vw)">
+  <h3>👥 使用者管理</h3>
+  <div class="sub">新增、刪除使用者，調整角色與重設密碼。管理員可檢索、匯入、刪除與管理使用者；一般使用者只能檢索與查核。角色調整立即生效；密碼被重設或帳號被刪除時，該使用者目前的登入會立刻失效。</div>
+  <div class="dtools"><button class="btn mini" id="uAdd">➕ 新增使用者</button><span class="sub" id="uInfo"></span></div>
+  <div style="max-height:52vh;overflow:auto"><table class="ut"><thead><tr><th>帳號</th><th>角色</th><th>建立時間</th><th></th></tr></thead><tbody id="uBody"></tbody></table></div>
+  <div class="errline" id="uErr"></div>
+  <div class="btns"><button class="btn" id="uClose">關閉</button></div>
+</dialog>
+<dialog id="dlgUserEdit" style="width:min(440px,94vw)">
+  <h3 id="ueTitle">新增使用者</h3>
+  <label class="fl" for="ueName">帳號（英數字與 . _ @ -）</label>
+  <input type="text" id="ueName" autocomplete="off" maxlength="64">
+  <label class="fl" for="uePw">密碼（至少 <span id="ueMin">10</span> 字元，需混合大小寫或數字）</label>
+  <input type="password" id="uePw" autocomplete="new-password">
+  <label class="fl" for="uePw2">再輸入一次密碼</label>
+  <input type="password" id="uePw2" autocomplete="new-password">
+  <div id="ueRoleBox"><label class="fl" for="ueRole">角色</label>
+  <select id="ueRole"><option value="user">一般使用者（只能檢索與查核）</option><option value="admin">管理員（可匯入、刪除、管理使用者）</option></select></div>
+  <div class="errline" id="ueErr"></div>
+  <div class="btns"><button class="btn" id="ueCancel">取消</button><button class="btn primary" style="padding:7px 18px;font-size:14px" id="ueOk">儲存</button></div>
 </dialog>
 <dialog id="dlgSet" style="max-width:820px;width:94vw">
   <h3>🌐 目前的連線設定</h3>
@@ -224,13 +286,15 @@ async function refreshStatus(){
   const s = await api('/api/status');
   applyOllama(s);
   $('#docs').textContent = `已載入程序書 ${s.docs.length} 份 · 條文區塊 ${s.chunks} 塊`;
-  st.docs = s.docs; st.ready = s.ready;
+  st.docs = s.docs; st.ready = s.ready; st.folders = s.folders || [];
+  syncScope();
   // 登入資訊:啟用登入時顯示帳號與登出;非管理員隱藏匯入 / 刪除 / 重建索引
   const au = s.auth || {enabled:false, role:'admin'};
   $('#userChip').hidden = $('#bLogout').hidden = !au.enabled;
   if(au.enabled) $('#userChip').textContent = `👤 ${au.user}${au.role==='admin'?'（管理員）':''}`;
   st.isAdmin = au.role === 'admin';
   ['bImport','bImportDir','bDelete','bReindex','bSettings'].forEach(i=>{ $('#'+i).hidden = !st.isAdmin; });
+  $('#bUsers').hidden = !(st.isAdmin && au.enabled);      // 沒有啟用登入時沒有帳號可管理
   return s;
 }
 async function loadExamples(){
@@ -337,7 +401,7 @@ function plainText(){
 /* ---------- 查詢 ---------- */
 function setBusy(b){
   st.busy=b; $('#bGo').disabled=b||!st.canRun; $('#bStop').disabled=!b; $('#bar').style.display=b?'block':'none';
-  ['bImport','bImportDir','bDelete','bReindex'].forEach(i=>$('#'+i).disabled=b);
+  ['bImport','bImportDir','bDelete','bReindex','bUsers'].forEach(i=>$('#'+i).disabled=b);
 }
 async function run(){
   if(st.busy) return;
@@ -347,7 +411,7 @@ async function run(){
   const live=el('div','empty','🔎 檢索條文中…'); $('#results').appendChild(live);
   const t0=Date.now(); st.ctrl=new AbortController();
   try{
-    const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,query:q,model}),signal:st.ctrl.signal});
+    const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,query:q,model,folders:st.scope||undefined}),signal:st.ctrl.signal});
     if(r.status===401){ location.href='/login'; return; }
     if(!r.ok){ const j=await r.json().catch(()=>({})); throw new Error(j.error||('HTTP '+r.status)); }
     const rd=r.body.getReader(); const dec=new TextDecoder(); let buf='', got=false;
@@ -405,7 +469,12 @@ async function startJob(path, body, title){
 $('#bReindex').onclick=()=>{ if(confirm('將清除並重新建立全部索引，需要數分鐘。含掃描 PDF 時，已辨識過的檔案不會重做 OCR。確定嗎？')) startJob('/api/reindex',{}, '⚙ 重建索引中…'); };
 function b64(buf){ let bin=''; for(let i=0;i<buf.length;i+=0x8000) bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000)); return btoa(bin); }
 const MAX_FILE=50*1024*1024, BATCH_BYTES=40*1024*1024;
-async function importFiles(fileList){
+function folderOf(f, target, keep){
+  const rp = f.webkitRelativePath || f._rel || '';
+  const dir = rp.includes('/') ? rp.slice(0, rp.lastIndexOf('/')) : '';
+  return [target, keep ? dir : ''].filter(Boolean).join('/');
+}
+async function importFiles(fileList, target='', keep=true){
   const all=[...fileList]; if(!all.length) return;
   let ok=all.filter(f=>/\.(md|txt|docx|pdf|xlsx|xlsm|xls)$/i.test(f.name) && !/^(~\$|\.)/.test(f.name)); const skipped=all.length-ok.length;
   if(!ok.length){ toast('⚠️ 沒有可匯入的檔案 (支援 .md .txt .docx .pdf .xlsx .xls)'); return; }
@@ -420,7 +489,7 @@ async function importFiles(fileList){
   for(let k=0;k<batches.length;k++){
     const title = batches.length>1 ? `${base}　第 ${k+1}/${batches.length} 批` : base;
     $('#jobTitle').textContent=title; $('#jobMsg').textContent='讀取檔案中…';
-    const files=[]; for(const f of batches[k]) files.push({filename:f.name, content:b64(new Uint8Array(await f.arrayBuffer()))});
+    const files=[]; for(const f of batches[k]) files.push({filename:f.name, folder:folderOf(f,target,keep), content:b64(new Uint8Array(await f.arrayBuffer()))});
     try{ await api('/api/import',{files}); }
     catch(e){
       const msg = /HTTP 409/.test(e.message) ? '已有其他匯入或索引工作進行中,請稍後再試' : e.message;
@@ -434,10 +503,25 @@ async function importFiles(fileList){
   showJob(j, base, {done:agg.total, total:agg.total, results:agg.results});
   await finishJob();
 }
-$('#bImport').onclick=()=>$('#file').click();
-$('#bImportDir').onclick=()=>$('#dir').click();
-$('#file').onchange=async e=>{ const fl=[...e.target.files]; e.target.value=''; await importFiles(fl); };
-$('#dir').onchange=async e=>{ const fl=[...e.target.files]; e.target.value=''; await importFiles(fl); };
+function openImport(){
+  const dl=$('#impFolderList'); dl.innerHTML='';
+  (st.folders||[]).filter(f=>f.name).forEach(f=>{ const o=document.createElement('option'); o.value=f.name; dl.appendChild(o); });
+  $('#impFolder').value = localStorage.getItem('isms_imp_folder') || ''; $('#impErr').textContent='';
+  $('#dlgImp').showModal();
+}
+function impTarget(){
+  const v=$('#impFolder').value.trim().replace(/\\/g,'/').replace(/^\/+|\/+$/g,'');
+  if(v.split('/').length>3){ $('#impErr').textContent='目錄最多 3 層'; return null; }
+  if(v && v.split('/').some(p=>!p||p==='.'||p==='..'||p.startsWith('.')||/[<>:"|?*]/.test(p))){ $('#impErr').textContent='目錄名稱不合法（不可含 < > : " | ? *，也不可以 . 開頭）'; return null; }
+  localStorage.setItem('isms_imp_folder', v); return v;
+}
+$('#bImport').onclick=openImport;
+$('#bImportDir').onclick=openImport;
+$('#impCancel').onclick=()=>$('#dlgImp').close();
+$('#impPickFiles').onclick=()=>{ if(impTarget()!==null) $('#file').click(); };
+$('#impPickDir').onclick=()=>{ if(impTarget()!==null) $('#dir').click(); };
+$('#file').onchange=async e=>{ const fl=[...e.target.files]; e.target.value=''; if(!fl.length) return; const t=impTarget(); $('#dlgImp').close(); await importFiles(fl, t||'', false); };
+$('#dir').onchange=async e=>{ const fl=[...e.target.files]; e.target.value=''; if(!fl.length) return; const t=impTarget(); $('#dlgImp').close(); await importFiles(fl, t||'', $('#impKeep').checked); };
 // 拖放匯入
 let dragN=0;
 window.addEventListener('dragenter',e=>{ if(e.dataTransfer&&[...e.dataTransfer.types].includes('Files')){ dragN++; $('#drop').hidden=false; e.preventDefault(); }});
@@ -448,20 +532,143 @@ window.addEventListener('drop',async e=>{
   if(st.busy||!e.dataTransfer) return;
   const out=[];
   const walk=async entry=>{
-    if(entry.isFile){ out.push(await new Promise(r=>entry.file(r))); }
+    if(entry.isFile){ const f=await new Promise(r=>entry.file(r)); f._rel=entry.fullPath.replace(/^\//,''); out.push(f); }
     else if(entry.isDirectory){ const rd=entry.createReader(); let batch;
       do{ batch=await new Promise(r=>rd.readEntries(r)); for(const c of batch) await walk(c); }while(batch.length); }
   };
   const items=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
   if(items.length){ for(const it of items) await walk(it); } else out.push(...e.dataTransfer.files);
-  importFiles(out);
+  importFiles(out, '', true);          // 拖放:拖進來的資料夾會保留結構;單獨的檔案放根目錄
 });
+/* ---------- 刪除 (可複選) ---------- */
+const delSel = new Set();
+const dirOf = p => p.includes('/') ? p.slice(0,p.lastIndexOf('/')) : '';
+const baseOf = p => p.slice(p.lastIndexOf('/')+1);
+const folderLabel = f => f ? f : '（根目錄）';
+function delVisible(){ const k=$('#delFilter').value.trim().toLowerCase(); return (st.docs||[]).filter(d=>!k||d.toLowerCase().includes(k)); }
+function renderDel(){
+  const box=$('#delList'); box.innerHTML=''; const vis=delVisible();
+  if(!vis.length){ box.appendChild(el('div','empty','沒有符合的文件')); }
+  const groups={}; vis.forEach(d=>{ (groups[dirOf(d)]=groups[dirOf(d)]||[]).push(d); });
+  Object.keys(groups).sort().forEach(g=>{
+    const h=el('div','fh'); const hc=document.createElement('input'); hc.type='checkbox';
+    hc.checked=groups[g].every(d=>delSel.has(d));
+    hc.onchange=()=>{ groups[g].forEach(d=>hc.checked?delSel.add(d):delSel.delete(d)); renderDel(); };
+    const hl=el('label','', '📁 '+folderLabel(g)); hl.prepend(hc);
+    h.appendChild(hl); h.appendChild(el('span','cnt',groups[g].length+' 份')); box.appendChild(h);
+    groups[g].forEach(d=>{
+      const row=el('div','it'); const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=delSel.has(d);
+      cb.onchange=()=>{ cb.checked?delSel.add(d):delSel.delete(d); updDel(); };
+      const lb=el('label','',baseOf(d)); lb.prepend(cb); row.appendChild(lb); box.appendChild(row);
+    });
+  });
+  updDel();
+}
+function updDel(){ const n=delSel.size; $('#delCount').textContent=`已選 ${n} 份（共 ${(st.docs||[]).length} 份）`; $('#delOk').disabled=!n; $('#delOk').textContent=n?`刪除所選 (${n})`:'刪除所選'; }
 $('#bDelete').onclick=async()=>{
   const s=await refreshStatus(); if(!s.docs.length){ toast('目前沒有程序書可刪除'); return; }
-  const sel=$('#delSel'); sel.innerHTML=''; s.docs.forEach(d=>{const o=el('option','',d); o.value=d; sel.appendChild(o);}); $('#dlgDel').showModal();
+  delSel.clear(); $('#delFilter').value=''; renderDel(); $('#dlgDel').showModal();
 };
+$('#delFilter').oninput=renderDel;
+$('#delAll').onclick=()=>{ delVisible().forEach(d=>delSel.add(d)); renderDel(); };
+$('#delNone').onclick=()=>{ delSel.clear(); renderDel(); };
 $('#delCancel').onclick=()=>$('#dlgDel').close();
-$('#delOk').onclick=()=>{ const f=$('#delSel').value; $('#dlgDel').close(); if(f) startJob('/api/delete',{filename:f},'🗑 刪除 '+f+'…'); };
+$('#delOk').onclick=()=>{
+  const names=[...delSel]; if(!names.length) return;
+  const preview = names.slice(0,8).join('\n') + (names.length>8?`\n…等共 ${names.length} 份`:'');
+  if(!confirm(`確定刪除以下 ${names.length} 份文件？檔案與索引都會刪除，無法復原。\n\n${preview}`)) return;
+  $('#dlgDel').close(); startJob('/api/delete',{filenames:names},`🗑 刪除 ${names.length} 份…`);
+};
+
+/* ---------- 檢索範圍 (目錄,可複選) ---------- */
+st.scope = (()=>{ try{ const v=JSON.parse(localStorage.getItem('isms_scope')||'null'); return Array.isArray(v)&&v.length?v:null; }catch(e){ return null; } })();
+function syncScope(){
+  const names=(st.folders||[]).map(f=>f.name);
+  if(st.scope){ st.scope=st.scope.filter(n=>names.includes(n)); if(!st.scope.length||st.scope.length===names.length) st.scope=null; }
+  const withDocs=(st.folders||[]).filter(f=>f.docs>0);
+  const b=$('#bScope'); b.hidden = withDocs.length<2 && !st.scope;       // 只有一個目錄時不需要選
+  if(!st.scope) b.textContent='📚 檢索範圍：全部';
+  else if(st.scope.length===1) b.textContent='📚 檢索範圍：'+folderLabel(st.scope[0]);
+  else b.textContent=`📚 檢索範圍：${st.scope.length} 個目錄`;
+  b.style.background = st.scope ? 'var(--blue)' : ''; b.style.color = st.scope ? '#fff' : '';
+  localStorage.setItem('isms_scope', JSON.stringify(st.scope));
+}
+const scSel = new Set();
+function renderScope(){
+  const box=$('#scList'); box.innerHTML='';
+  (st.folders||[]).forEach(f=>{
+    const depth=f.name?f.name.split('/').length-1:0;
+    const row=el('div','fh'); row.style.paddingLeft=(10+depth*18)+'px'; row.style.position='static';
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=scSel.has(f.name);
+    cb.onchange=()=>{ (st.folders||[]).forEach(g=>{ if(g.name===f.name || (f.name && g.name.startsWith(f.name+'/'))) cb.checked?scSel.add(g.name):scSel.delete(g.name); }); renderScope(); };
+    const lb=el('label','','📁 '+folderLabel(f.name)); lb.prepend(cb); row.appendChild(lb);
+    row.appendChild(el('span','cnt',f.docs+' 份')); box.appendChild(row);
+  });
+  const n=scSel.size, tot=(st.folders||[]).length;
+  $('#scCount').textContent = (!n||n===tot) ? '目前：檢索全部目錄' : `目前：已選 ${n} 個目錄`;
+}
+$('#bScope').onclick=()=>{ scSel.clear(); (st.scope||[]).forEach(n=>scSel.add(n)); renderScope(); $('#dlgScope').showModal(); };
+$('#scAll').onclick=()=>{ (st.folders||[]).forEach(f=>scSel.add(f.name)); renderScope(); };
+$('#scNone').onclick=()=>{ scSel.clear(); renderScope(); };
+$('#scCancel').onclick=()=>$('#dlgScope').close();
+$('#scOk').onclick=()=>{ st.scope=[...scSel]; syncScope(); $('#dlgScope').close(); toast(st.scope?`✅ 只檢索 ${st.scope.length} 個目錄`:'✅ 檢索全部目錄'); };
+
+/* ---------- 使用者管理 (管理員) ---------- */
+let uData=null;
+async function loadUsers(){
+  $('#uErr').textContent='';
+  try{ uData=await api('/api/users'); }catch(e){ $('#uErr').textContent='⚠ '+e.message; return; }
+  const body=$('#uBody'); body.innerHTML='';
+  $('#uInfo').textContent=`共 ${uData.users.length} 個帳號，其中管理員 ${uData.admins} 位`;
+  uData.users.forEach(u=>{
+    const tr=el('tr'); const td0=el('td','',u.username+(u.me?'（你）':'')); tr.appendChild(td0);
+    const td1=el('td'); const sel=document.createElement('select');
+    [['user','一般使用者'],['admin','管理員']].forEach(([v,t])=>{ const o=el('option','',t); o.value=v; sel.appendChild(o); });
+    sel.value=u.role;
+    sel.onchange=async()=>{
+      try{ await api('/api/users/save',{username:u.username, role:sel.value}); toast('✅ 已更新 '+u.username+' 的角色'); }
+      catch(e){ $('#uErr').textContent='⚠ '+e.message; }
+      loadUsers();
+    };
+    td1.appendChild(sel); tr.appendChild(td1);
+    tr.appendChild(el('td','sub',(u.created||'').replace('T',' ')));
+    const td3=el('td'); const acts=el('div','acts');
+    const bp=el('button','btn mini','重設密碼'); bp.onclick=()=>openUserEdit('pw',u);
+    const bd=el('button','btn dangerm','刪除'); bd.disabled=u.me; bd.title=u.me?'不能刪除自己目前登入的帳號':'';
+    bd.onclick=async()=>{
+      if(!confirm(`確定刪除帳號「${u.username}」？該使用者目前的登入會立刻失效。`)) return;
+      try{ await api('/api/users/delete',{username:u.username}); toast('🗑 已刪除 '+u.username); }
+      catch(e){ $('#uErr').textContent='⚠ '+e.message; }
+      loadUsers();
+    };
+    acts.append(bp,bd); td3.appendChild(acts); tr.appendChild(td3); body.appendChild(tr);
+  });
+}
+function openUserEdit(mode,u){
+  st.ue={mode,u}; $('#ueErr').textContent=''; $('#uePw').value=$('#uePw2').value='';
+  $('#ueMin').textContent=(uData&&uData.min_password)||10;
+  if(mode==='create'){ $('#ueTitle').textContent='新增使用者'; $('#ueName').value=''; $('#ueName').readOnly=false; $('#ueRoleBox').hidden=false; $('#ueRole').value='user'; }
+  else { $('#ueTitle').textContent='重設密碼：'+u.username; $('#ueName').value=u.username; $('#ueName').readOnly=true; $('#ueRoleBox').hidden=true; }
+  $('#dlgUserEdit').showModal(); (mode==='create'?$('#ueName'):$('#uePw')).focus();
+}
+$('#bUsers').onclick=async()=>{ await loadUsers(); $('#dlgUsers').showModal(); };
+$('#uClose').onclick=()=>$('#dlgUsers').close();
+$('#uAdd').onclick=()=>openUserEdit('create');
+$('#ueCancel').onclick=()=>$('#dlgUserEdit').close();
+$('#ueOk').onclick=async()=>{
+  const name=$('#ueName').value.trim(), pw=$('#uePw').value;
+  if(!name){ $('#ueErr').textContent='請輸入帳號'; return; }
+  if(!pw){ $('#ueErr').textContent='請輸入密碼'; return; }
+  if(pw!==$('#uePw2').value){ $('#ueErr').textContent='兩次輸入的密碼不一致'; return; }
+  const body={username:name, password:pw}; if(st.ue.mode==='create') body.role=$('#ueRole').value;
+  try{
+    const r=await api('/api/users/save', body);
+    $('#dlgUserEdit').close();
+    if(r.relogin){ alert('你的密碼已更新，請重新登入。'); location.href='/login'; return; }
+    toast(st.ue.mode==='create'?'✅ 已新增 '+name:'✅ 已重設 '+name+' 的密碼');
+  }catch(e){ $('#ueErr').textContent='⚠ '+e.message; return; }
+  loadUsers();
+};
 
 /* ---------- 連線設定 (管理員) ---------- */
 let setText='';

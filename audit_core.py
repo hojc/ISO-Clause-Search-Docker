@@ -949,6 +949,8 @@ class AuditComplianceSystem:
         self.collection = self.chroma_client.get_or_create_collection(
             name=COLLECTION_NAME, embedding_function=self.embedding_fn)
         os.makedirs(DOCS_DIR, exist_ok=True)
+        self.scope_folders = None            # 檢索範圍:None = 全部目錄;否則為目錄名稱集合 ("" 代表根目錄)
+        self._ensure_folder_meta()
         self.cancel_event = threading.Event()
         self.http = requests.Session()
         self._corpus = None        # 關鍵字檢索用的記憶體快取
@@ -979,10 +981,73 @@ class AuditComplianceSystem:
                                for r in self._corpus])
         return self._corpus
 
+    def _ensure_folder_meta(self):
+        """舊版索引沒有 folder 欄位:依 source_file 補上 (根目錄的檔案 folder = "")。"""
+        try:
+            data = self.collection.get(include=["metadatas"])
+            ids, metas = [], []
+            for i, m in zip(data["ids"], data["metadatas"]):
+                m = dict(m or {})
+                if "folder" not in m:
+                    m["folder"] = os.path.dirname(m.get("source_file", "").replace("\\", "/"))
+                    ids.append(i)
+                    metas.append(m)
+            for k in range(0, len(ids), 500):
+                self.collection.update(ids=ids[k:k + 500], metadatas=metas[k:k + 500])
+        except Exception:
+            pass
+
     def list_docs(self):
+        """知識庫內所有文件,以相對路徑表示 (例如 "ISMS-1-001.md" 或 "稽核/ISMS-2-004.docx")。"""
         if not os.path.isdir(DOCS_DIR):
             return []
-        return sorted(f for f in os.listdir(DOCS_DIR) if f.lower().endswith(SUPPORTED_EXTS) and not f.startswith(('~$', '.')))
+        out = []
+        for root, dirs, files in os.walk(DOCS_DIR):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+            for f in files:
+                if f.lower().endswith(SUPPORTED_EXTS) and not f.startswith(('~$', '.')):
+                    rel = os.path.relpath(os.path.join(root, f), DOCS_DIR).replace(os.sep, "/")
+                    out.append(rel)
+        return sorted(out)
+
+    def list_folders(self):
+        """回傳 [{"name": 目錄, "docs": 文件數}];根目錄 name 為 ""。有子目錄或根目錄有文件時才列出根目錄。"""
+        counts = {}
+        for d in self.list_docs():
+            counts[os.path.dirname(d)] = counts.get(os.path.dirname(d), 0) + 1
+        for root, dirs, _ in os.walk(DOCS_DIR):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            for d in dirs:
+                counts.setdefault(os.path.relpath(os.path.join(root, d), DOCS_DIR).replace(os.sep, "/"), 0)
+        return [{"name": k, "docs": counts[k]} for k in sorted(counts)]
+
+    @staticmethod
+    def clean_folder(name):
+        """驗證並正規化目錄名稱 ("" = 根目錄)。最多 3 層,禁止 .. 與隱藏目錄,避免寫到知識庫以外。"""
+        s = str(name or "").replace("\\", "/").strip().strip("/")
+        if not s:
+            return ""
+        parts = [p.strip() for p in s.split("/")]
+        if len(parts) > 3:
+            raise ValueError("目錄最多 3 層")
+        for p in parts:
+            if (not p or p in (".", "..") or p.startswith(".") or len(p) > 60
+                    or re.search(r'[<>:"|?*\x00-\x1f]', p)):
+                raise ValueError(f"目錄名稱不合法:{p or '(空白)'}")
+        return "/".join(parts)
+
+    def _where(self, doc_code=None):
+        conds = []
+        if doc_code:
+            conds.append({"doc_code": doc_code})
+        if self.scope_folders is not None:
+            conds.append({"folder": {"$in": sorted(self.scope_folders)}})
+        if not conds:
+            return None
+        return conds[0] if len(conds) == 1 else {"$and": conds}
+
+    def _in_scope(self, meta):
+        return self.scope_folders is None or meta.get("folder", "") in self.scope_folders
 
     @staticmethod
     def _doc_identity(filename):
@@ -1094,13 +1159,15 @@ class AuditComplianceSystem:
         return out
 
     def _index_file(self, filename, content):
-        chunks = self._chunk_and_format(content, filename)
+        """filename 是相對於知識庫根目錄的路徑 (可含子目錄)。"""
+        chunks = self._chunk_and_format(content, os.path.basename(filename))
         if not chunks:
             return 0
+        folder = os.path.dirname(filename)
         self.collection.upsert(
             documents=[c["text"] for c in chunks],
             metadatas=[{"doc_code": c["doc_code"], "doc_category": c["doc_category"],
-                        "source_file": filename, "clause_no": c["clause_no"],
+                        "source_file": filename, "folder": folder, "clause_no": c["clause_no"],
                         "path": c["path"], "kind": c["kind"]} for c in chunks],
             ids=[f"{filename}_chunk_{i}" for i in range(len(chunks))],
         )
@@ -1130,27 +1197,31 @@ class AuditComplianceSystem:
             msg += "\n⚠️ 失敗:" + "；".join(failed)
         return msg
 
-    def add_or_update_document(self, file_path, progress=None):
+    def add_or_update_document(self, file_path, progress=None, folder=""):
+        """匯入或更新一份文件到指定目錄 (folder="" 為根目錄);回傳訊息中的檔名為相對路徑。"""
         if not os.path.exists(file_path):
             return "錯誤:找不到檔案。"
-        filename = os.path.basename(file_path)
-        dest = os.path.join(DOCS_DIR, filename)
+        folder = self.clean_folder(folder)
+        base = os.path.basename(file_path)
+        filename = f"{folder}/{base}" if folder else base
+        dest = os.path.join(DOCS_DIR, *filename.split("/"))
         info = {"progress": progress}
         with self._lock:
             content = read_text_file(file_path, info)     # 先讀,再動檔案 (修正同路徑會被先刪的問題)
             if os.path.abspath(file_path) != os.path.abspath(dest):
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
                 shutil.copy2(file_path, dest)
             self.collection.delete(where={"source_file": filename})
             n = self._index_file(filename, content)
             self._invalidate()
         # 同一文件編號若已有別的檔案 (例如舊版 .md 與新版 .docx),兩份都會被檢索,提醒使用者
         dup = ""
-        m = DOC_CODE_RE.search(filename)
+        m = DOC_CODE_RE.search(base)
         if m:
             code = m.group(0).upper()
             others = []
             for f in self.list_docs():
-                fm = DOC_CODE_RE.search(f)
+                fm = DOC_CODE_RE.search(os.path.basename(f))
                 if f != filename and fm and fm.group(0).upper() == code:
                     others.append(f)
             if others:
@@ -1166,22 +1237,50 @@ class AuditComplianceSystem:
         return (f"⚠️ 檔案已匯入,但未擷取到有效條文:{filename}(請確認條文有編號,例如 1. 目的、4.7.1)"
                 f"{ocr}")
 
+    def _delete_one(self, filename):
+        self.collection.delete(where={"source_file": filename})
+        path = os.path.join(DOCS_DIR, *filename.split("/"))
+        if os.path.exists(path):
+            if filename.lower().endswith(".pdf"):
+                try:
+                    os.remove(_pdf_cache_path(path))          # 一併清掉 OCR 快取
+                except OSError:
+                    pass
+            os.remove(path)
+
     def delete_document(self, filename):
         try:
             with self._lock:
-                self.collection.delete(where={"source_file": filename})
-                path = os.path.join(DOCS_DIR, filename)
-                if os.path.exists(path):
-                    if filename.lower().endswith(".pdf"):
-                        try:
-                            os.remove(_pdf_cache_path(path))          # 一併清掉 OCR 快取
-                        except OSError:
-                            pass
-                    os.remove(path)
+                self._delete_one(filename)
                 self._invalidate()
             return f"🗑️ 已成功刪除檔案及其索引:{filename}"
         except Exception as e:
             return f"刪除失敗:{e}"
+
+    def delete_documents(self, filenames, progress=None):
+        """批次刪除 (檔案與索引)。刪完後順手移除已變成空的子目錄 (根目錄不動)。回傳 (訊息, 逐檔結果)。"""
+        results, folders = [], set()
+        with self._lock:
+            for i, f in enumerate(filenames, 1):
+                try:
+                    self._delete_one(f)
+                    folders.add(os.path.dirname(f))
+                    results.append({"name": f, "ok": True, "msg": "已刪除"})
+                except Exception as e:
+                    results.append({"name": f, "ok": False, "msg": f"失敗:{e}"})
+                if progress:
+                    progress(i, len(filenames))
+            self._invalidate()
+        for d in sorted(folders, key=len, reverse=True):
+            while d:
+                try:
+                    os.rmdir(os.path.join(DOCS_DIR, *d.split("/")))     # 只會移除空目錄
+                except OSError:
+                    break
+                d = os.path.dirname(d)
+        n_ok = sum(1 for r in results if r["ok"])
+        head = "🗑️ 已刪除" if n_ok == len(results) else "⚠️ 部分刪除"
+        return f"{head}:成功 {n_ok} / {len(results)} 份 (檔案與索引)", results
 
     # ---------- Ollama ----------
     def list_models(self):
@@ -1278,8 +1377,9 @@ class AuditComplianceSystem:
 
     def _vector_rank(self, text, n, doc_code):
         kw = {"query_texts": [text], "n_results": n}
-        if doc_code:
-            kw["where"] = {"doc_code": doc_code}
+        where = self._where(doc_code)
+        if where:
+            kw["where"] = where
         try:
             res = self.collection.query(**kw)
             return list(res["ids"][0]) if res["ids"] else []
@@ -1289,8 +1389,9 @@ class AuditComplianceSystem:
     def _best_distance(self, text, doc_code):
         """原始問句與最近條文的向量距離,用來判斷「程序書根本沒寫這件事」。"""
         kw = {"query_texts": [text], "n_results": 1}
-        if doc_code:
-            kw["where"] = {"doc_code": doc_code}
+        where = self._where(doc_code)
+        if where:
+            kw["where"] = where
         try:
             return self.collection.query(**kw)["distances"][0][0]
         except Exception:
@@ -1329,7 +1430,8 @@ class AuditComplianceSystem:
         if qtoks and self._bm25:
             bm = self._bm25.scores(qtoks)
             order = sorted((i for i, s in enumerate(bm) if s > 0
-                            and (not doc_code or corpus[i]["meta"].get("doc_code") == doc_code)),
+                            and (not doc_code or corpus[i]["meta"].get("doc_code") == doc_code)
+                            and self._in_scope(corpus[i]["meta"])),
                            key=lambda i: -bm[i])[:fetch_k]
             add_ranks([corpus[i]["id"] for i in order])
 
@@ -1338,7 +1440,8 @@ class AuditComplianceSystem:
         by_id = {r["id"]: r for r in corpus}
         if refs:
             for r in corpus:
-                if (r["meta"].get("clause_no") or "").upper() in refs and (not doc_code or r["meta"].get("doc_code") == doc_code):
+                if ((r["meta"].get("clause_no") or "").upper() in refs
+                        and (not doc_code or r["meta"].get("doc_code") == doc_code) and self._in_scope(r["meta"])):
                     score[r["id"]] = score.get(r["id"], 0.0) + 0.05
 
         # 微調:完整片語命中、頻率類問題、目的/範圍類條文降權

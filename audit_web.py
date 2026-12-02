@@ -44,7 +44,8 @@ MAX_UPLOAD = 50 * 1024 * 1024          # 單檔上限 50 MB (掃描 PDF 常有�
 MAX_BATCH = 64 * 1024 * 1024           # 單次請求的總大小上限 64 MB (網頁會自動分批)
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
 COOKIE = "isms_session"
-ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete"}
+ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete", "/api/users/save", "/api/users/delete"}
+MAX_USERS = 200
 
 system = None
 query_lock = threading.Lock()           # Ollama 一次只處理一個查詢
@@ -115,11 +116,74 @@ def status_payload(sess):
         chunks = system.collection.count()
     except Exception:
         chunks = 0
-    out = {"docs": docs, "chunks": chunks, "ready": chunks > 0, "job": dict(job), "busy": query_lock.locked(),
+    out = {"docs": docs, "folders": system.list_folders(), "chunks": chunks, "ready": chunks > 0, "job": dict(job),
+           "busy": query_lock.locked(),
            "auth": {"enabled": not sess.get("anon"), "user": "" if sess.get("anon") else sess["user"],
                     "role": sess["role"]}}
     out.update(ollama_state())
     return out
+
+
+def users_payload(sess):
+    rows = []
+    for key, role in users.list():
+        u = users.get(key) or {}
+        rows.append({"username": u.get("name", key), "role": role, "created": u.get("created", ""),
+                     "me": bool(sess.get("user")) and key == sess["user"].lower()})
+    return {"enabled": auth_enabled(), "users": rows, "min_password": auth.MIN_PASSWORD_LEN,
+            "admins": sum(1 for r in rows if r["role"] == "admin")}
+
+
+def users_save(data, sess, ip):
+    """管理員新增使用者、改角色、重設密碼。回傳 (狀態碼, 內容)。"""
+    if not auth_enabled():
+        return 400, {"error": "尚未啟用登入,請先用指令建立第一個管理員帳號 (--add-user)"}
+    name = str(data.get("username", "")).strip()
+    role = str(data.get("role", "")).strip()
+    password = str(data.get("password", ""))
+    existing = users.get(name)
+    try:
+        if not auth.NAME_RE.match(name):
+            return 400, {"error": "帳號只能用英數字與 . _ @ -,最長 64 字元"}
+        if existing:
+            role = role or existing.get("role", "user")
+            if password:
+                problem = auth.check_password_strength(password)
+                if problem:
+                    return 400, {"error": problem}
+                users.set_user(name, password, role)
+            else:
+                users.set_role(name, role)
+            audit("user_updated", sess["user"], ip, target=name, role=role, password_changed=bool(password))
+            return 200, {"ok": True, "updated": True, "relogin": bool(password) and name.lower() == sess["user"].lower()}
+        if role not in auth.ROLES:
+            return 400, {"error": "請選擇角色"}
+        if not password:
+            return 400, {"error": "新增使用者必須設定密碼"}
+        problem = auth.check_password_strength(password)
+        if problem:
+            return 400, {"error": problem}
+        if len(users.list()) >= MAX_USERS:
+            return 400, {"error": f"帳號數量已達上限 {MAX_USERS}"}
+        users.set_user(name, password, role)
+        audit("user_created", sess["user"], ip, target=name, role=role)
+        return 200, {"ok": True, "created": True}
+    except ValueError as e:
+        return 400, {"error": str(e)}
+
+
+def users_delete(data, sess, ip):
+    if not auth_enabled():
+        return 400, {"error": "尚未啟用登入"}
+    name = str(data.get("username", "")).strip()
+    if name.lower() == (sess.get("user") or "").lower():
+        return 400, {"error": "不能刪除自己目前登入的帳號"}
+    try:
+        users.delete(name)
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    audit("user_deleted", sess["user"], ip, target=name)
+    return 200, {"ok": True}
 
 
 def settings_payload(client_ip, host_header):
@@ -342,6 +406,10 @@ class Handler(BaseHTTPRequestHandler):
             if sess["role"] != "admin":
                 return self._send(403, {"error": "需要管理員權限"})
             return self._send(200, settings_payload(self._ip(), self.headers.get("Host")))
+        if path == "/api/users":
+            if sess["role"] != "admin":
+                return self._send(403, {"error": "需要管理員權限"})
+            return self._send(200, users_payload(sess))
         if path == "/api/examples":
             q = parse_qs(u.query)
             mode = (q.get("mode") or ["search"])[0]
@@ -388,12 +456,31 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/import":
                 return self._import(data, sess)
             if path == "/api/delete":
-                name = str(data.get("filename", ""))
-                if name not in system.list_docs():
-                    return self._send(404, {"error": "找不到該檔案"})
-                audit("delete", sess["user"], self._ip(), file=name)
-                ok = start_job("刪除", lambda: system.delete_document(name))
+                names = data.get("filenames")
+                if names is None:
+                    names = [data.get("filename", "")]
+                if not isinstance(names, list) or not names:
+                    return self._send(400, {"error": "沒有選取要刪除的檔案"})
+                names = list(dict.fromkeys(str(n) for n in names))        # 去重並保留順序
+                existing = set(system.list_docs())
+                missing = [n for n in names if n not in existing]
+                if missing:
+                    return self._send(404, {"error": "找不到檔案:" + "、".join(missing[:5])})
+                audit("delete", sess["user"], self._ip(), count=len(names), files=names[:50])
+
+                def work():
+                    job.update(total=len(names), done=0, results=[])
+                    msg, res = system.delete_documents(names, progress=lambda i, n: job.update(done=i))
+                    job["results"] = res
+                    return msg
+                ok = start_job(f"刪除 {len(names)} 份", work)
                 return self._send(200 if ok else 409, {"started": ok})
+            if path == "/api/users/save":
+                code, body = users_save(data, sess, self._ip())
+                return self._send(code, body)
+            if path == "/api/users/delete":
+                code, body = users_delete(data, sess, self._ip())
+                return self._send(code, body)
         except Exception as e:
             return self._send(500, {"error": str(e)})
         self._send(404, {"error": "not found"})
@@ -445,6 +532,12 @@ class Handler(BaseHTTPRequestHandler):
         accepted, rejected, total = {}, [], 0
         for f in files:
             name = os.path.basename(str(f.get("filename", "")).replace("\\", "/"))
+            try:
+                folder = system.clean_folder(f.get("folder", data.get("folder", "")))
+            except ValueError as e:
+                rejected.append({"name": name or "(無檔名)", "ok": False, "msg": f"略過:{e}"})
+                continue
+            rel = f"{folder}/{name}" if folder else name
             if name.startswith(("~$", ".")):
                 rejected.append({"name": name, "ok": False, "msg": "略過:Office 暫存檔 / 隱藏檔"})
                 continue
@@ -467,10 +560,12 @@ class Handler(BaseHTTPRequestHandler):
             if total > MAX_BATCH:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return self._send(400, {"error": "單次請求總大小超過 64 MB"})
-            path = os.path.join(tmp_dir, name)
+            sub = os.path.join(tmp_dir, str(len(accepted)))          # 每個檔案一個子目錄,不同目錄的同名檔不會互相覆蓋
+            os.makedirs(sub, exist_ok=True)
+            path = os.path.join(sub, name)
             with open(path, "wb") as out:
                 out.write(raw)
-            accepted[name] = path          # 同名檔案以最後一個為準
+            accepted[rel] = (path, folder)          # 同一目錄、同名檔案以最後一個為準
         if not accepted:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return self._send(400, {"error": "沒有可匯入的檔案", "results": rejected})
@@ -479,9 +574,10 @@ class Handler(BaseHTTPRequestHandler):
         def work():
             job.update(total=len(accepted) + len(rejected), done=len(rejected), results=list(rejected))
             try:
-                for name, path in accepted.items():
+                for name, (path, folder) in accepted.items():
                     try:
-                        msg = system.add_or_update_document(path, progress=lambda s, n=name: job.update(note=f"{n}:{s}"))
+                        msg = system.add_or_update_document(path, progress=lambda s, n=name: job.update(note=f"{n}:{s}"),
+                                                            folder=folder)
                         ok = msg.startswith("✅")
                     except Exception as e:
                         msg, ok = f"失敗:{e}", False
@@ -508,10 +604,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "提問過長 (上限 4000 字)"})
         if not system.is_db_ready():
             return self._send(409, {"error": "尚無索引,請先匯入程序書或重建索引"})
+        scope = data.get("folders")
+        if scope is not None:
+            if not isinstance(scope, list):
+                return self._send(400, {"error": "folders 格式錯誤"})
+            valid = {f["name"] for f in system.list_folders()}
+            scope = {str(x) for x in scope}
+            if not scope <= valid:
+                return self._send(400, {"error": "檢索範圍包含不存在的目錄,請重新整理頁面"})
+            if not scope:
+                scope = None
         if not query_lock.acquire(blocking=False):
             return self._send(409, {"error": "目前有另一個查詢進行中,請稍候再試"})
         query_owner["user"] = sess["user"]
-        audit("query", sess["user"], self._ip(), mode=mode, model=model)
+        system.scope_folders = scope
+        audit("query", sess["user"], self._ip(), mode=mode, model=model,
+              scope="all" if scope is None else f"{len(scope)} folders")
         # NDJSON 串流:{"stage":..} / {"progress":n} ... 最後 {"result":..,"elapsed":..}
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -549,6 +657,7 @@ class Handler(BaseHTTPRequestHandler):
             emit({"result": res, "elapsed": round(time.time() - t0, 2), "mode": mode, "model": model})
         finally:
             system.stage = lambda s: None
+            system.scope_folders = None
             query_owner["user"] = ""
             query_lock.release()
 

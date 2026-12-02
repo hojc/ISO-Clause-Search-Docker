@@ -127,8 +127,27 @@ class UserStore:
             raise ValueError("角色必須是 admin 或 user")
         with self._lock:
             self._load()
-            self._users[name.lower()] = {"hash": hash_password(password), "role": role, "name": name,
-                                         "created": datetime.datetime.now().isoformat(timespec="seconds")}
+            old = self._users.get(name.lower())
+            if old and old.get("role") == "admin" and role != "admin" and \
+                    sum(1 for v in self._users.values() if v.get("role") == "admin") <= 1:
+                raise ValueError("不能把最後一位管理員降為一般使用者")
+            self._users[name.lower()] = {"hash": hash_password(password), "role": role, "name": (old or {}).get("name", name),
+                                         "created": (old or {}).get("created") or datetime.datetime.now().isoformat(timespec="seconds")}
+            self._save()
+
+    def set_role(self, name, role):
+        """只改角色,不動密碼 (登入中的連線階段不受影響)。"""
+        if role not in ROLES:
+            raise ValueError("角色必須是 admin 或 user")
+        with self._lock:
+            self._load()
+            u = self._users.get((name or "").lower())
+            if not u:
+                raise ValueError("找不到該帳號")
+            if u.get("role") == "admin" and role != "admin" and \
+                    sum(1 for v in self._users.values() if v.get("role") == "admin") <= 1:
+                raise ValueError("不能把最後一位管理員降為一般使用者")
+            u["role"] = role
             self._save()
 
     def delete(self, name):
