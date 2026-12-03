@@ -18,6 +18,8 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:var(--fs)/1.65 -apple-system,"PingFang TC","Microsoft JhengHei UI","Noto Sans CJK TC",sans-serif;display:flex;flex-direction:column;height:100vh}
 header{background:var(--head);color:#fff;padding:12px 24px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header h1{font-size:17px;margin:0;font-weight:700;flex:1;min-width:350px}
+header .grp{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+#embedSel{max-width:290px}
 header label{color:#cbd5e1;font-size:12px;font-weight:600}
 select,button,textarea{font:inherit;color:inherit}
 select{padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
@@ -119,7 +121,8 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
 <body>
 <header>
   <h1>🛡️ ISMS 程序書條文檢索與合規查核</h1>
-  <span id="olChip" class="chip">偵測中…</span><label>模型</label><select id="model"></select>
+  <span id="olChip" class="chip">偵測中…</span><span class="grp"><label>模型</label><select id="model"></select></span>
+  <span class="grp"><label title="把程序書轉成向量、用來找出相關條文的模型。換模型後索引要用新模型重建">檢索</label><select id="embedSel" title="嵌入模型"></select></span>
   <span id="userChip" class="chip" hidden></span><button class="btn ghost" id="bLogout" hidden>登出</button>
   <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx / .pdf / .xlsx / .xls 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
   <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf / .xlsx / .xls">📁 匯入資料夾</button>
@@ -264,6 +267,36 @@ function parseFields(block){
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls) e.className=cls; if(text!==undefined) e.textContent=text; return e; }
 
 /* ---------- 狀態 / 模型 / 範例 ---------- */
+function embedLabel(m){
+  return `${m.name}${m.current?'（使用中）':''} · ${m.ready?'索引已就緒':(m.installed?'需建立索引':'未安裝')}`;
+}
+function applyEmbed(s){
+  const e=s.embed||{models:[]}; st.embed=e; const sel=$('#embedSel');
+  const sig=JSON.stringify([e.current,(e.models||[]).map(m=>[m.name,m.ready,m.installed])]);
+  if(sel.dataset.sig!==sig){
+    sel.innerHTML='';
+    (e.models||[]).forEach(m=>{ const o=el('option','',embedLabel(m)); o.value=m.name; o.disabled=!m.installed&&!m.current; sel.appendChild(o); });
+    sel.value=e.current; sel.dataset.sig=sig;
+  }
+  sel.disabled=!st.isAdmin || !!e.maintenance;
+  const cur=(e.models||[]).find(m=>m.current);
+  sel.title=`嵌入模型：${e.current||''}${cur&&cur.note?'\n'+cur.note:''}${st.isAdmin?'\n切換後索引要用新模型建立（舊模型的索引會保留）':'\n只有管理員可以切換'}`;
+  if(e.maintenance){ const ban=$('#banner'); ban.hidden=false; ban.className=''; ban.textContent=`系統維護中：${e.maintenance}，暫時不能查詢。`; st.canRun=false; $('#bGo').disabled=true; }
+}
+function embedChange(){
+  const sel=$('#embedSel'), to=sel.value, e=st.embed||{models:[]}, cur=e.current;
+  if(!to||to===cur) return;
+  const m=e.models.find(x=>x.name===to), cm=e.models.find(x=>x.current)||{chunks:0};
+  const L=[`切換檢索用的嵌入模型：${cur} → ${to}`,''];
+  if(m.ready) L.push('這個模型的索引已建立，且與目前的文件一致：切換只要幾秒。');
+  else{
+    const a=Math.max(1,Math.round(cm.chunks/20/60)), b=Math.max(a+1,Math.round(cm.chunks/8/60));
+    L.push(`這個模型還沒有索引（或文件有變動），需要用它重建 ${cm.chunks} 個區塊的索引，預估約 ${a} 到 ${b} 分鐘。期間所有人都不能查詢。`);
+  }
+  L.push('切換後查詢快取會清空。原模型的索引會保留，之後切回去不必重建。','有人正在查詢或排隊時，系統會拒絕切換。','','確定要切換嗎？');
+  if(!confirm(L.join('\n'))){ sel.value=cur; return; }
+  startJob('/api/embed/switch',{model:to},'🔄 切換嵌入模型中…').then(async()=>{ $('#embedSel').dataset.sig=''; await refreshStatus(); }).catch(()=>{});
+}
 function applyOllama(s){
   const sel=$('#model'), chip=$('#olChip'), ban=$('#banner');
   const sig=s.models.join('|');
@@ -297,6 +330,7 @@ async function refreshStatus(){
   $('#userChip').hidden = $('#bLogout').hidden = !au.enabled;
   if(au.enabled) $('#userChip').textContent = `👤 ${au.user}${au.role==='admin'?'（管理員）':''}`;
   st.isAdmin = au.role === 'admin';
+  applyEmbed(s);
   ['bImport','bImportDir','bDelete','bReindex','bSettings'].forEach(i=>{ $('#'+i).hidden = !st.isAdmin; });
   $('#bUsers').hidden = !(st.isAdmin && au.enabled);      // 沒有啟用登入時沒有帳號可管理
   return s;
@@ -413,7 +447,7 @@ function plainText(){
 /* ---------- 查詢 ---------- */
 function setBusy(b){
   st.busy=b; $('#bGo').disabled=b||!st.canRun; $('#bStop').disabled=!b; $('#bar').style.display=b?'block':'none';
-  ['bImport','bImportDir','bDelete','bReindex','bUsers'].forEach(i=>$('#'+i).disabled=b);
+  ['bImport','bImportDir','bDelete','bReindex','bUsers','embedSel'].forEach(i=>{ const x=$('#'+i); if(x) x.disabled=b || (i==='embedSel' && !st.isAdmin); });
 }
 async function run(noCache){
   if(st.busy) return; noCache=(noCache===true);
@@ -491,6 +525,7 @@ async function startJob(path, body, title){
   try{ await api(path, body); }catch(e){ toast('⚠️ '+e.message); return null; }
   const j=await pollJob(title); await finishJob(); return j;
 }
+$('#embedSel').onchange=embedChange;
 $('#bReindex').onclick=()=>{ if(confirm('將清除並重新建立全部索引，需要數分鐘。含掃描 PDF 時，已辨識過的檔案不會重做 OCR。確定嗎？')) startJob('/api/reindex',{}, '⚙ 重建索引中…'); };
 function b64(buf){ let bin=''; for(let i=0;i<buf.length;i+=0x8000) bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000)); return btoa(bin); }
 const MAX_FILE=50*1024*1024, BATCH_BYTES=40*1024*1024;

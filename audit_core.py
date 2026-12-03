@@ -25,6 +25,7 @@ import re
 import sys
 import math
 import json
+import hashlib
 import time
 import shutil
 import tempfile
@@ -50,7 +51,37 @@ DOCS_DIR = os.path.join(BASE_DIR, "ISO27001")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "bge-m3")
 OLLAMA_EMBED_URL = OLLAMA_BASE + "/api/embed"
 # 集合名稱含嵌入模型名,換模型時不會與舊索引的向量維度衝突 (需重建索引)
-COLLECTION_NAME = "isms_v11_" + re.sub(r'\W+', '_', EMBED_MODEL)
+COLLECTION_NAME = "isms_v11_" + re.sub(r'\W+', '_', EMBED_MODEL)       # 預設模型的集合名稱 (相容用);實際依目前模型
+
+
+# 各嵌入模型的特性:查詢前綴、「程序書沒寫」距離門檻、快取相似度門檻 (相似度尺度因模型而異,不能共用同一組數字)
+EMBED_PROFILES = {
+    "bge-m3": {"query_prefix": "", "doc_prefix": "", "max_dist": 0.89, "max_dist_fwd": 1.03, "cache_sim": 0.90,
+               "note": "BAAI,多語、無須前綴"},
+    "snowflake-arctic-embed2": {"query_prefix": "query: ", "doc_prefix": "", "max_dist": 1.35, "max_dist_fwd": 1.20,
+                                "cache_sim": 0.90, "note": "Snowflake Arctic-embed-l-v2.0,查詢需加 'query: ' 前綴,距離尺度較大"},
+}
+_DEFAULT_PROFILE = {"query_prefix": "", "doc_prefix": "", "max_dist": 0.89, "max_dist_fwd": 1.03, "cache_sim": 0.90,
+                    "note": "未知模型:沿用 bge-m3 的門檻,請先用 probe_floor.py 校準"}
+
+
+def embed_profile(model):
+    base = (model or "").split(":")[0].lower()
+    for k, v in EMBED_PROFILES.items():
+        if base == k:
+            return dict(v, known=True)
+    return dict(_DEFAULT_PROFILE, known=False)
+
+
+def norm_model(model):
+    m = (model or "").strip()
+    return m[:-len(":latest")] if m.endswith(":latest") else m
+
+
+def collection_name_for(model):
+    return "isms_v11_" + re.sub(r'\W+', '_', norm_model(model))
+
+
 USE_QUERY_REWRITE = os.environ.get("QUERY_REWRITE", "0") == "1"   # 以 LLM 改寫查詢,預設關閉:實測在單份程序書上反而降低排序
 SECTION_MAX_CHARS = 1200       # 「整節」區塊的字數上限
 RRF_K = 60
@@ -908,12 +939,23 @@ class OllamaEmbedding(embedding_functions.EmbeddingFunction):
     """以 Ollama 的 bge-m3 產生多語嵌入 (中文語意遠優於 Chroma 預設的英文 MiniLM)。"""
     BATCH = 16
 
-    def __init__(self, model=EMBED_MODEL, url=OLLAMA_EMBED_URL):
+    def __init__(self, model=EMBED_MODEL, url=OLLAMA_EMBED_URL, query_prefix=None, doc_prefix=None):
         self.model, self.url = model, url
+        prof = embed_profile(model)
+        self.query_prefix = prof["query_prefix"] if query_prefix is None else query_prefix
+        self.doc_prefix = prof["doc_prefix"] if doc_prefix is None else doc_prefix
         self.http = requests.Session()
+
+    def embed_query(self, input):
+        """查詢端 (collection.query 會呼叫):有些模型 (如 arctic-embed2) 要求查詢加前綴、文件不加。"""
+        texts = [input] if isinstance(input, str) else list(input)
+        return self._embed([self.query_prefix + t for t in texts])
 
     def __call__(self, input):
         texts = [input] if isinstance(input, str) else list(input)
+        return self._embed([self.doc_prefix + t for t in texts] if self.doc_prefix else texts)
+
+    def _embed(self, texts):
         out = []
         for i in range(0, len(texts), self.BATCH):
             try:
@@ -949,9 +991,15 @@ def _no_stage(_s):
 class AuditComplianceSystem:
     def __init__(self):
         self.chroma_client = chromadb.PersistentClient(path=DB_PATH)
-        self.embedding_fn = OllamaEmbedding()
+        self.embed_source = "env" if os.environ.get("EMBED_MODEL") else "default"
+        self.embed_model = norm_model(self._saved_embed_model() or EMBED_MODEL)
+        if self.embed_model != norm_model(EMBED_MODEL) and self._saved_embed_model():
+            self.embed_source = "saved"
+        self.profile = embed_profile(self.embed_model)
+        self.embedding_fn = OllamaEmbedding(self.embed_model)
         self.collection = self.chroma_client.get_or_create_collection(
-            name=COLLECTION_NAME, embedding_function=self.embedding_fn)
+            name=collection_name_for(self.embed_model), embedding_function=self.embedding_fn)
+        self.maintenance = ""                # 非空字串 = 正在維護 (切換模型 / 重建索引),暫停接受查詢
         os.makedirs(DOCS_DIR, exist_ok=True)
         # 以下四個「每次查詢的狀態」存在執行緒區域變數,多人同時查詢時各查詢互不干擾 (見下方 property)
         self._tls = threading.local()
@@ -999,6 +1047,151 @@ class AuditComplianceSystem:
     @last_best_distance.setter
     def last_best_distance(self, v):
         self._tls.best_distance = v
+
+    # ---------- 嵌入模型切換 ----------
+    @property
+    def max_dist(self):
+        return float(os.environ["MAX_VECTOR_DISTANCE"]) if "MAX_VECTOR_DISTANCE" in os.environ else self.profile["max_dist"]
+
+    @property
+    def max_dist_fwd(self):
+        return (float(os.environ["MAX_VECTOR_DISTANCE_FORWARD"]) if "MAX_VECTOR_DISTANCE_FORWARD" in os.environ
+                else self.profile["max_dist_fwd"])
+
+    @staticmethod
+    def _saved_embed_model():
+        try:
+            with open(os.path.join(BASE_DIR, "embed_model.txt"), encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def _stamps_path(self):
+        return os.path.join(BASE_DIR, "index_stamps.json")
+
+    def _disk_stamp(self):
+        """知識庫目前檔案狀態的指紋 (相對路徑、大小、修改時間)。與某個模型索引建立時的指紋不同 = 該索引已過期。"""
+        h = hashlib.sha256()
+        for f in sorted(self.list_docs()):
+            try:
+                st = os.stat(os.path.join(DOCS_DIR, *f.split("/")))
+                h.update(f"{f}|{st.st_size}|{int(st.st_mtime)}\n".encode("utf-8"))
+            except OSError:
+                h.update(f"{f}|?\n".encode("utf-8"))
+        return h.hexdigest()
+
+    def _load_stamps(self):
+        try:
+            with open(self._stamps_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_stamp(self):
+        """目前模型的索引剛與檔案同步:記下指紋。其他模型的指紋不動,切換過去時就知道它們過期了。"""
+        try:
+            st = self._load_stamps()
+            st[collection_name_for(self.embed_model)] = self._disk_stamp()
+            tmp = self._stamps_path() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f)
+            os.replace(tmp, self._stamps_path())
+        except OSError:
+            pass
+
+    def embed_state(self, name):
+        """某個嵌入模型的索引狀態:chunks、是否與目前檔案同步。"""
+        cname = collection_name_for(name)
+        try:
+            col = self.chroma_client.get_collection(name=cname, embedding_function=OllamaEmbedding(norm_model(name)))
+            chunks = col.count()
+        except Exception:
+            chunks = 0
+        stamp = self._load_stamps().get(cname)
+        if norm_model(name) == self.embed_model and stamp is None and chunks > 0:
+            stamp = self._disk_stamp()          # 舊版建立的索引沒有指紋:視為與檔案同步,並補記
+            self._save_stamp()
+        in_sync = chunks > 0 and stamp == self._disk_stamp()
+        return {"name": norm_model(name), "chunks": chunks, "in_sync": in_sync, "ready": in_sync}
+
+    def switch_embed_model(self, name, progress=None):
+        """切換嵌入模型。該模型的索引不存在或已過期就重建 (只重建它自己的集合,舊模型的索引保留,切回去不必重建)。
+        失敗會回到原本的模型。回傳訊息。"""
+        name = norm_model(name)
+        if name == self.embed_model and self.embed_state(name)["in_sync"]:
+            return f"目前已經是 {name},索引與檔案同步。"
+        old = (self.embed_model, self.profile, self.embedding_fn, self.collection)
+        t0 = time.time()
+        with self._lock:
+            self.embed_model = name
+            self.profile = embed_profile(name)
+            self.embedding_fn = OllamaEmbedding(name)
+            self.collection = self.chroma_client.get_or_create_collection(
+                name=collection_name_for(name), embedding_function=self.embedding_fn)
+            self._invalidate()
+        try:
+            self.embedding_fn(["連線測試"])                     # 先確認模型能用
+            st = self.embed_state(name)
+            if st["in_sync"]:
+                msg = f"✅ 已切換到 {name}(沿用先前建立的索引,{st['chunks']} 個區塊)。"
+            else:
+                if not self.list_docs():
+                    msg = f"✅ 已切換到 {name};知識庫目前沒有文件,匯入後會建立索引。"
+                else:
+                    if progress:
+                        progress("正在用新模型建立索引…")
+                    built = self.init_all_documents()
+                    msg = f"✅ 已切換到 {name},並重建索引 ({time.time() - t0:.0f} 秒)。\n" + built
+            with open(os.path.join(BASE_DIR, "embed_model.txt"), "w", encoding="utf-8") as f:
+                f.write(name)
+            self.embed_source = "saved"
+            return msg
+        except Exception as e:
+            with self._lock:
+                self.embed_model, self.profile, self.embedding_fn, self.collection = old
+                self._invalidate()
+            return f"⚠ 切換失敗,已回到 {old[0]}:{e}"
+
+    def list_embed_models(self):
+        """Ollama 已安裝、具備 embedding 能力的模型。"""
+        out = []
+        try:
+            tags = self.http.get(OLLAMA_TAGS_URL, timeout=3).json().get("models", [])
+        except Exception:
+            return out
+        cache = getattr(self, "_embed_cap", None)
+        if cache is None:
+            cache = self._embed_cap = {}
+        for m in tags:
+            nm, dg = m["name"], m.get("digest", "")
+            if cache.get(nm, (None, None))[0] != dg:
+                caps = None
+                try:
+                    r = self.http.post(OLLAMA_BASE + "/api/show", json={"model": nm}, timeout=5)
+                    if r.status_code == 200:
+                        caps = "embedding" in (r.json().get("capabilities") or [])
+                except Exception:
+                    pass
+                if caps is None:
+                    caps = bool(re.search(r'embed|bge|minilm|e5|gte|nomic|arctic', nm, re.IGNORECASE))
+                cache[nm] = (dg, caps)
+            if cache[nm][1]:
+                out.append(norm_model(nm))
+        return sorted(set(out))
+
+    def embed_overview(self):
+        """給畫面用:目前的嵌入模型、設定來源,以及 Ollama 上每個可用嵌入模型的索引狀態。"""
+        installed = set(self.list_embed_models())
+        models = []
+        for n in sorted(installed | {self.embed_model}):
+            st = self.embed_state(n)
+            prof = embed_profile(n)
+            st.update(note=prof["note"], known=prof["known"], current=(n == self.embed_model), installed=n in installed)
+            models.append(st)
+        return {"current": self.embed_model, "source": self.embed_source, "maintenance": self.maintenance,
+                "profile": {k: self.profile[k] for k in ("query_prefix", "note", "known")} |
+                           {"max_dist": self.max_dist, "max_dist_fwd": self.max_dist_fwd, "cache_sim": self.profile["cache_sim"]},
+                "models": models, "docs": len(self.list_docs())}
 
     # ---------- 索引管理 ----------
     def is_db_ready(self):
@@ -1224,11 +1417,11 @@ class AuditComplianceSystem:
             return f"錯誤:{DOCS_DIR} 目錄內沒有 .txt / .md 程序書。"
         with self._lock:
             try:
-                self.chroma_client.delete_collection(name=COLLECTION_NAME)
+                self.chroma_client.delete_collection(name=collection_name_for(self.embed_model))
             except Exception:
                 pass
             self.collection = self.chroma_client.create_collection(
-                name=COLLECTION_NAME, embedding_function=self.embedding_fn)
+                name=collection_name_for(self.embed_model), embedding_function=self.embedding_fn)
             self._invalidate()
             total, failed = 0, []
             for f in files:
@@ -1237,6 +1430,7 @@ class AuditComplianceSystem:
                 except Exception as e:
                     failed.append(f"{f} ({e})")
             self._invalidate()
+        self._save_stamp()
         msg = f"✅ 初始化完畢!共匯入 {len(files) - len(failed)} 份程序書、{total} 個條文區塊。"
         if failed:
             msg += "\n⚠️ 失敗:" + "；".join(failed)
@@ -1259,6 +1453,7 @@ class AuditComplianceSystem:
             self.collection.delete(where={"source_file": filename})
             n = self._index_file(filename, content)
             self._invalidate()
+            self._save_stamp()
         # 同一文件編號若已有別的檔案 (例如舊版 .md 與新版 .docx),兩份都會被檢索,提醒使用者
         dup = ""
         m = DOC_CODE_RE.search(base)
@@ -1298,6 +1493,7 @@ class AuditComplianceSystem:
             with self._lock:
                 self._delete_one(filename)
                 self._invalidate()
+                self._save_stamp()
             return f"🗑️ 已成功刪除檔案及其索引:{filename}"
         except Exception as e:
             return f"刪除失敗:{e}"
@@ -1316,6 +1512,7 @@ class AuditComplianceSystem:
                 if progress:
                     progress(i, len(filenames))
             self._invalidate()
+        self._save_stamp()
         for d in sorted(folders, key=len, reverse=True):
             while d:
                 try:
@@ -1446,7 +1643,7 @@ class AuditComplianceSystem:
         """問句點名條號時不判為範圍外;否則最近距離超過門檻視為程序書未涵蓋。"""
         if CLAUSE_REF_RE.search(query):
             return False
-        return self.last_best_distance > (limit or MAX_VECTOR_DISTANCE)
+        return self.last_best_distance > (limit or self.max_dist)
 
     def _hybrid_retrieve(self, query, top_k, doc_code=None, plan=None):
         plan = plan or {}
@@ -1554,7 +1751,7 @@ class AuditComplianceSystem:
         items = self._hybrid_retrieve(scenario, RETRIEVE_TOP_K_FORWARD, plan=plan)
         if not items:
             return "查無資料。"
-        if self.out_of_scope(scenario, MAX_VECTOR_DISTANCE_FORWARD):
+        if self.out_of_scope(scenario, self.max_dist_fwd):
             return ("【判定結果】：資料不足無法判定\n【依據文件】：無\n【依據條文】：無\n"
                     "【差異說明】：已載入的程序書中找不到與此情境相近的條文 (檢索距離超過門檻),未交由模型判定。")
         context, kept = self._numbered_context(items)

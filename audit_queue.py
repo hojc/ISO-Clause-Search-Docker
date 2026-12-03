@@ -296,6 +296,8 @@ def scope_key(scope):
 def serve_query(h, system, sched, cache, *, mode, question, model, scope, user, qid=None, no_cache=False, audit=None):
     """h: 請求處理器 (需有 _send / send_response / wfile)。已驗證過參數。
     串流 NDJSON:{"queue":{..}} 排隊中 → {"stage":..} / {"progress":n} → {"result":..,"elapsed":..,"cached":{..}?}"""
+    if getattr(system, "maintenance", ""):
+        return h._send(503, {"error": f"系統維護中({system.maintenance}),請稍候再試"})
     skey = scope_key(scope)
     vec, hit = None, None
     if cache is not None and cache.enabled:
@@ -391,3 +393,43 @@ def serve_query(h, system, sched, cache, *, mode, question, model, scope, user, 
 
 def _noop(_s):
     pass
+
+
+def cache_threshold(system):
+    """快取相似度門檻:環境變數優先,否則用目前嵌入模型的校準值 (不同模型的相似度尺度不同)。"""
+    import os
+    try:
+        return float(os.environ["ISMS_CACHE_SIMILARITY"])
+    except (KeyError, ValueError):
+        return float(system.profile["cache_sim"])
+
+
+def embed_switch(system, sched, cache, start_job, model):
+    """管理員切換嵌入模型。回傳 (HTTP 狀態碼, 內容)。需要沒有人在查詢;模型的索引不存在或已過期時會在背景重建。"""
+    name = (model or "").strip()
+    if name.endswith(":latest"):
+        name = name[:-len(":latest")]
+    if not name:
+        return 400, {"error": "請選擇嵌入模型"}
+    if name not in system.list_embed_models():
+        return 400, {"error": f"Ollama 上找不到嵌入模型 {name}(需先 ollama pull {name})"}
+    if name == system.embed_model and system.embed_state(name)["in_sync"]:
+        return 200, {"started": False, "message": f"目前已經在使用 {name}"}
+    system.maintenance = f"切換嵌入模型到 {name}"           # 先擋住新查詢,再檢查有沒有人正在查
+    st = sched.stats()
+    if st["running"] or st["waiting"]:
+        system.maintenance = ""
+        return 409, {"error": f"目前有 {st['running']} 人正在分析、{st['waiting']} 人排隊,請等他們完成後再切換"}
+
+    def work():
+        try:
+            return system.switch_embed_model(name)
+        finally:
+            system.maintenance = ""
+            if cache is not None:
+                cache.clear()
+                cache.threshold = cache_threshold(system)
+    if not start_job(f"切換嵌入模型:{name}", work):
+        system.maintenance = ""
+        return 409, {"error": "已有其他匯入或索引工作進行中,請稍後再試"}
+    return 200, {"started": True}

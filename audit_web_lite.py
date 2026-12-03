@@ -63,7 +63,7 @@ def start_job(name, fn):
     def run():
         try:
             msg = fn()
-            job.update(message=str(msg), ok=not str(msg).startswith(("錯誤", "刪除失敗", "發生錯誤")))
+            job.update(message=str(msg), ok=not str(msg).startswith(("錯誤", "刪除失敗", "發生錯誤", "⚠ 切換失敗")))
         except Exception as e:
             job.update(message=f"發生錯誤:{e}", ok=False)
         finally:
@@ -80,11 +80,12 @@ def ollama_state():
         names = [m["name"] for m in r.json().get("models", [])]
     except Exception as e:
         return {"ollama_ok": False, "ollama_url": core.OLLAMA_BASE, "ollama_error": type(e).__name__,
-                "models": [], "embed_ok": False, "embed_model": core.EMBED_MODEL}
+                "models": [], "embed_ok": False, "embed_model": system.embed_model if system else core.EMBED_MODEL}
     chat = [n for n in names if not re.search(r'embed|bge|minilm|rerank', n, re.IGNORECASE)]
-    embed_ok = any(n == core.EMBED_MODEL or n.startswith(core.EMBED_MODEL + ":") for n in names)
+    em = system.embed_model if system else core.EMBED_MODEL
+    embed_ok = any(n == em or n.startswith(em + ":") for n in names)
     return {"ollama_ok": True, "ollama_url": core.OLLAMA_BASE, "models": chat, "embed_ok": embed_ok,
-            "embed_model": core.EMBED_MODEL}
+            "embed_model": em}
 
 
 def status_payload():
@@ -98,6 +99,10 @@ def status_payload():
            "cache": CACHE.stats() if CACHE else {"enabled": False},
            "auth": {"enabled": False, "user": "", "role": "admin"}}
     out.update(ollama_state())
+    try:
+        out["embed"] = system.embed_overview()
+    except Exception as e:
+        out["embed"] = {"current": system.embed_model, "models": [], "error": str(e), "maintenance": system.maintenance}
     return out
 
 
@@ -159,6 +164,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             if path == "/api/cache/clear":
                 return self._send(200, {"ok": True, "cleared": CACHE.clear() if CACHE else 0})
+            if path == "/api/embed/switch":
+                code, body = aq.embed_switch(system, SCHED, CACHE, start_job, data.get("model", ""))
+                return self._send(code, body)
             if path == "/api/reindex":
                 ok = start_job("重建索引", system.init_all_documents)
                 return self._send(200 if ok else 409, {"started": ok})
@@ -264,6 +272,8 @@ class Handler(BaseHTTPRequestHandler):
         mode = "search" if data.get("mode") == "search" else "verify"
         question = str(data.get("query", "")).strip()
         model = str(data.get("model", "")).strip()
+        if system.maintenance:
+            return self._send(503, {"error": f"系統維護中({system.maintenance}),請稍候再試"})
         if not question:
             return self._send(400, {"error": "請輸入提問"})
         if len(question) > 4000:
@@ -299,7 +309,7 @@ def main():
     system = core.AuditComplianceSystem()
     global CACHE
     CACHE = aq.SemanticCache(
-        system.embedding_fn, threshold=_env_num("ISMS_CACHE_SIMILARITY", 0.90, float),
+        lambda t: system.embedding_fn(t), threshold=aq.cache_threshold(system),
         max_entries=_env_num("ISMS_CACHE_MAX", 500), ttl_seconds=_env_num("ISMS_CACHE_TTL_HOURS", 24, float) * 3600,
         enabled=os.environ.get("ISMS_CACHE", "1") != "0")
     try:

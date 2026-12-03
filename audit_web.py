@@ -45,7 +45,7 @@ MAX_UPLOAD = 50 * 1024 * 1024          # 單檔上限 50 MB (掃描 PDF 常有�
 MAX_BATCH = 64 * 1024 * 1024           # 單次請求的總大小上限 64 MB (網頁會自動分批)
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
 COOKIE = "isms_session"
-ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete", "/api/users/save", "/api/users/delete", "/api/cache/clear"}
+ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete", "/api/users/save", "/api/users/delete", "/api/cache/clear", "/api/embed/switch"}
 MAX_USERS = 200
 
 system = None
@@ -98,7 +98,7 @@ def start_job(name, fn):
     def run():
         try:
             msg = fn()
-            job.update(message=str(msg), ok=not str(msg).startswith(("錯誤", "刪除失敗", "發生錯誤")))
+            job.update(message=str(msg), ok=not str(msg).startswith(("錯誤", "刪除失敗", "發生錯誤", "⚠ 切換失敗")))
         except Exception as e:
             job.update(message=f"發生錯誤:{e}", ok=False)
         finally:
@@ -115,11 +115,12 @@ def ollama_state():
         names = [m["name"] for m in r.json().get("models", [])]
     except Exception as e:
         return {"ollama_ok": False, "ollama_url": core.OLLAMA_BASE, "ollama_error": type(e).__name__,
-                "models": [], "embed_ok": False, "embed_model": core.EMBED_MODEL}
+                "models": [], "embed_ok": False, "embed_model": system.embed_model if system else core.EMBED_MODEL}
     chat = [n for n in names if not re.search(r'embed|bge|minilm|rerank', n, re.IGNORECASE)]
-    embed_ok = any(n == core.EMBED_MODEL or n.startswith(core.EMBED_MODEL + ":") for n in names)
+    em = system.embed_model if system else core.EMBED_MODEL
+    embed_ok = any(n == em or n.startswith(em + ":") for n in names)
     return {"ollama_ok": True, "ollama_url": core.OLLAMA_BASE, "models": chat, "embed_ok": embed_ok,
-            "embed_model": core.EMBED_MODEL}
+            "embed_model": em}
 
 
 def status_payload(sess):
@@ -134,6 +135,10 @@ def status_payload(sess):
            "auth": {"enabled": not sess.get("anon"), "user": "" if sess.get("anon") else sess["user"],
                     "role": sess["role"]}}
     out.update(ollama_state())
+    try:
+        out["embed"] = system.embed_overview()
+    except Exception as e:
+        out["embed"] = {"current": system.embed_model, "models": [], "error": str(e), "maintenance": system.maintenance}
     return out
 
 
@@ -248,6 +253,13 @@ def settings_payload(client_ip, host_header):
                 "ISMS_ALLOW_IP_HOSTS", "ok" if ip_eff else ("warn" if CFG["allow_ip"] else "info")),
             row("允許的主機名稱", "、".join(local_names + extra_names), "ISMS_ALLOWED_HOSTS", "info"),
             row("真實來源位址", "由代理提供 (PROXY protocol)" if CFG["proxy_protocol"] else "直接連線位址", "ISMS_PROXY_PROTOCOL", "info")]},
+        {"title": "檢索模型", "rows": [
+            row("嵌入模型", f"{system.embed_model}　({ {'saved': '管理員在畫面上選的', 'env': '環境變數指定', 'default': '預設'}.get(system.embed_source, '') })",
+                "EMBED_MODEL (畫面上切換後以畫面為準)", "info"),
+            row("查詢前綴", repr(system.profile["query_prefix"]) if system.profile["query_prefix"] else "不需要", "", "info"),
+            row("「程序書沒寫」距離門檻", f"反向 {system.max_dist:g}、正向 {system.max_dist_fwd:g}"
+                + ("" if system.profile.get("known") else "　(未知模型,沿用預設值,建議先校準)"),
+                "MAX_VECTOR_DISTANCE / MAX_VECTOR_DISTANCE_FORWARD", "info" if system.profile.get("known") else "warn")]},
         {"title": "多人同時查詢", "rows": [
             row("同時分析人數", f"{SCHED.slots} 人 (其餘排隊;需與 Ollama 的 OLLAMA_NUM_PARALLEL 一致)", "ISMS_MAX_PARALLEL", "info"),
             row("最多排隊人數", f"{SCHED.max_queue} 人,超過會被拒絕;排隊逾 {SCHED.max_wait / 60:g} 分鐘放棄", "ISMS_MAX_QUEUE / ISMS_QUEUE_TIMEOUT", "info"),
@@ -477,6 +489,11 @@ class Handler(BaseHTTPRequestHandler):
                 n = CACHE.clear() if CACHE else 0
                 audit("cache_cleared", sess["user"], self._ip(), entries=n)
                 return self._send(200, {"ok": True, "cleared": n})
+            if path == "/api/embed/switch":
+                code, body = aq.embed_switch(system, SCHED, CACHE, start_job, data.get("model", ""))
+                if code == 200 and body.get("started"):
+                    audit("embed_switch", sess["user"], self._ip(), model=str(data.get("model", ""))[:80])
+                return self._send(code, body)
             if path == "/api/reindex":
                 audit("reindex", sess["user"], self._ip())
                 ok = start_job("重建索引", system.init_all_documents)
@@ -626,6 +643,8 @@ class Handler(BaseHTTPRequestHandler):
         mode = "search" if data.get("mode") == "search" else "verify"
         question = str(data.get("query", "")).strip()
         model = str(data.get("model", "")).strip()
+        if system.maintenance:
+            return self._send(503, {"error": f"系統維護中({system.maintenance}),請稍候再試"})
         if not question:
             return self._send(400, {"error": "請輸入提問"})
         if len(question) > 4000:
@@ -800,7 +819,7 @@ def main():
     system = core.AuditComplianceSystem()
     global CACHE
     CACHE = aq.SemanticCache(
-        system.embedding_fn, threshold=_env_num("ISMS_CACHE_SIMILARITY", 0.90, float),
+        lambda t: system.embedding_fn(t), threshold=aq.cache_threshold(system),
         max_entries=_env_num("ISMS_CACHE_MAX", 500), ttl_seconds=_env_num("ISMS_CACHE_TTL_HOURS", 24, float) * 3600,
         enabled=os.environ.get("ISMS_CACHE", "1") != "0")
     local_only = a.host in ("127.0.0.1", "localhost", "::1")
