@@ -11,7 +11,8 @@ BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 
 > 本專案只含程式，**不含任何程序書內容與模型**。請自行匯入你的文件，並自行安裝 Ollama 與模型。
 
-<img width="1464" height="710" alt="image" src="https://github.com/user-attachments/assets/29c24fbf-9860-49f2-8afe-9db0467e657e" />
+<img width="1466" height="727" alt="image" src="https://github.com/user-attachments/assets/c6f6650c-eb05-47fc-adaf-3d3db26934c7" />
+
 
 
 ## 版本
