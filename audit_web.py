@@ -254,7 +254,7 @@ def settings_payload(client_ip, host_header):
             row("允許的主機名稱", "、".join(local_names + extra_names), "ISMS_ALLOWED_HOSTS", "info"),
             row("真實來源位址", "由代理提供 (PROXY protocol)" if CFG["proxy_protocol"] else "直接連線位址", "ISMS_PROXY_PROTOCOL", "info")]},
         {"title": "檢索模型", "rows": [
-            row("嵌入模型", f"{system.embed_model}　({ {'saved': '管理員在畫面上選的', 'env': '環境變數指定', 'default': '預設'}.get(system.embed_source, '') })",
+            row("嵌入模型", f"{system.embed_model}　({ {'saved': '管理員在畫面上選的', 'env': '環境變數指定', 'default': '預設', 'legacy': '沿用舊版建立的索引'}.get(system.embed_source, '') })",
                 "EMBED_MODEL (畫面上切換後以畫面為準)", "info"),
             row("查詢前綴", repr(system.profile["query_prefix"]) if system.profile["query_prefix"] else "不需要", "", "info"),
             row("「程序書沒寫」距離門檻", f"反向 {system.max_dist:g}、正向 {system.max_dist_fwd:g}"

@@ -48,7 +48,7 @@ LLM_NUM_CTX = 8192
 BASE_DIR = os.environ.get("AUDIT_BASE_DIR") or os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "audit_vector_db")
 DOCS_DIR = os.path.join(BASE_DIR, "ISO27001")
-EMBED_MODEL = os.environ.get("EMBED_MODEL", "bge-m3")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "snowflake-arctic-embed2")
 OLLAMA_EMBED_URL = OLLAMA_BASE + "/api/embed"
 # 集合名稱含嵌入模型名,換模型時不會與舊索引的向量維度衝突 (需重建索引)
 COLLECTION_NAME = "isms_v11_" + re.sub(r'\W+', '_', EMBED_MODEL)       # 預設模型的集合名稱 (相容用);實際依目前模型
@@ -88,7 +88,7 @@ RRF_K = 60
 
 RETRIEVE_TOP_K_REVERSE = 8
 RETRIEVE_TOP_K_FORWARD = 4
-# 最近條文的向量距離 (bge-m3, cosine) 超過此值 → 判定程序書未涵蓋該主題。
+# 最近條文的向量距離 (以 bge-m3 校準;各模型實際使用的門檻見 EMBED_PROFILES) 超過此值 → 判定程序書未涵蓋該主題。
 # 0.89 是依 ISMS-1-001 實測 (範圍內 ≤0.87、範圍外 ≥0.90) 的起點,換文件集後請用 probe_floor.py 重新校準。
 MAX_VECTOR_DISTANCE = float(os.environ.get("MAX_VECTOR_DISTANCE", "0.89"))
 MAX_VECTOR_DISTANCE_FORWARD = float(os.environ.get("MAX_VECTOR_DISTANCE_FORWARD", "1.03"))   # 情境句較長,距離天生偏大,門檻另訂
@@ -936,7 +936,7 @@ def expand_query(text):
 
 
 class OllamaEmbedding(embedding_functions.EmbeddingFunction):
-    """以 Ollama 的 bge-m3 產生多語嵌入 (中文語意遠優於 Chroma 預設的英文 MiniLM)。"""
+    """以 Ollama 的嵌入模型 (預設 snowflake-arctic-embed2) 產生多語嵌入 (中文語意遠優於 Chroma 預設的英文 MiniLM)。"""
     BATCH = 16
 
     def __init__(self, model=EMBED_MODEL, url=OLLAMA_EMBED_URL, query_prefix=None, doc_prefix=None):
@@ -995,6 +995,18 @@ class AuditComplianceSystem:
         self.embed_model = norm_model(self._saved_embed_model() or EMBED_MODEL)
         if self.embed_model != norm_model(EMBED_MODEL) and self._saved_embed_model():
             self.embed_source = "saved"
+        if self.embed_source == "default":
+            # 舊版 (預設 bge-m3) 建立的資料卷:預設模型還沒有索引、但舊模型有索引時,繼續用舊模型,不要讓服務突然變成「尚無索引」
+            def _count(m):
+                try:
+                    return self.chroma_client.get_collection(name=collection_name_for(m)).count()
+                except Exception:
+                    return 0
+            if _count(self.embed_model) == 0:
+                for m in EMBED_PROFILES:
+                    if m != self.embed_model and _count(m) > 0:
+                        self.embed_model, self.embed_source = m, "legacy"
+                        break
         self.profile = embed_profile(self.embed_model)
         self.embedding_fn = OllamaEmbedding(self.embed_model)
         self.collection = self.chroma_client.get_or_create_collection(

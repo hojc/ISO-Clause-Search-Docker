@@ -3,7 +3,7 @@
 提醒：標準程序書禁止上傳雲端AI！
 BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 
-在自己的電腦上，用本機 Ollama（llama3.1 與 bge-m3）檢索 ISMS 程序書條文，
+在自己的電腦上，用本機 Ollama（llama3.1 與 snowflake-arctic-embed2）檢索 ISMS 程序書條文，
 並判定稽核情境是否合規的網頁服務。
 以 Docker 封裝，
 程序書文檔與向量索引都留在本機端，
@@ -16,7 +16,7 @@ BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 
 ## 版本
 
-目前版本是 **v2.4.0**（`main` 分支，本頁說明的就是這一版）。每個版本都有對應的標籤，可用 `git checkout <標籤>` 取得；原版 v1.0 另外固定在 [`v1-original` 分支](https://github.com/hojc/ISO-Clause-Search-Docker/tree/v1-original)，內容保持原樣。
+目前版本是 **v2.4.1**（`main` 分支，本頁說明的就是這一版）。每個版本都有對應的標籤，可用 `git checkout <標籤>` 取得；原版 v1.0 另外固定在 [`v1-original` 分支](https://github.com/hojc/ISO-Clause-Search-Docker/tree/v1-original)，內容保持原樣。
 
 ### 各版本摘要
 
@@ -28,7 +28,8 @@ BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 | **v2.1.0** | `v2.1.0`（`bb483f3`） | 登入紀錄更完整（失敗原因、鎖定事件、`--show-log`）；可選用 PROXY protocol 取得真實來源位址；管理員畫面新增「🌐 連線設定」。 |
 | **v2.2.0** | `v2.2.0`（`a022d0e`） | 知識庫分目錄、檢索範圍可複選目錄、批次刪除、網頁管理使用者；另附免登入的精簡版。 |
 | **v2.3.0** | `v2.3.0` | 多人同時查詢：超過名額的人排隊並看到「前面還有 N 人」；相似度 ≥ 90% 的提問直接回傳快取答案並標明；每個查詢的狀態各自獨立。 |
-| **v2.4.0**（目前） | `v2.4.0` | 管理員可在畫面切換嵌入模型（bge-m3、snowflake-arctic-embed2 等）；每個模型各有索引與校準值，過期的索引自動重建。 |
+| **v2.4.0** | `v2.4.0`（`4578c14`） | 管理員可在畫面切換嵌入模型；每個模型各有索引與校準值，過期的索引自動重建。 |
+| **v2.4.1**（目前） | `v2.4.1` | 預設嵌入模型由 bge-m3 改為 snowflake-arctic-embed2（舊資料卷若只有 bge-m3 的索引會繼續使用它）；其餘功能與 v2.4.0 相同。 |
 
 ### 功能對照
 
@@ -76,14 +77,14 @@ BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 ## 運作方式與需求
 
 ```
-瀏覽器 ──HTTPS──▶ 容器內的網頁服務（本專案） ──▶ 本機 Ollama（llama3.1、bge-m3）
+瀏覽器 ──HTTPS──▶ 容器內的網頁服務（本專案） ──▶ 本機 Ollama（llama3.1、snowflake-arctic-embed2）
                          └─ 程序書、索引、帳號、憑證、稽核記錄：存在 /data（Docker volume）
 ```
 
 - Docker 引擎（Mac 建議用 Colima；Windows 可用 Docker Desktop 或 WSL2 內的 Docker）。
 - 本機已安裝並啟動 [Ollama](https://ollama.com/)，並下載嵌入模型與至少一個對話模型：
   ```
-  ollama pull bge-m3
+  ollama pull snowflake-arctic-embed2
   ollama pull llama3.1
   ```
   本專案以 llama3.1 調校與測試。畫面上的模型下拉選單會列出 Ollama 已安裝的所有對話模型，也可選用其他模型（例如 llama3.2），但未針對它們調校。
@@ -145,18 +146,18 @@ docker exec -it isms-search python audit_web.py --add-user admin --role admin
 - **舊索引**：從 v2.1.0 以前升級時，服務啟動會自動替舊索引補上目錄欄位，不需要重建；原本的文件都在「根目錄」。
 - **批次刪除**：刪除視窗列出全部文件（依目錄分組），可關鍵字篩選、勾選單一文件或整個目錄，確認後一次刪除檔案與索引。清單中只要有一份已不存在，整批不會執行。刪完後變空的子目錄自動移除（根目錄保留）。
 
-## 切換嵌入模型（bge-m3 / snowflake-arctic-embed2）
+## 嵌入模型：snowflake-arctic-embed2（可切換為 bge-m3）
 
-管理員可以在畫面右上角「檢索」下拉選單切換「嵌入模型」（把程序書轉成向量、用來找出相關條文的模型）。選單列出 Ollama 上已安裝、具備 embedding 能力的模型，並標示該模型的索引是否已就緒。
+預設使用 snowflake-arctic-embed2（v2.4.0 起；之前的版本是 bge-m3）。管理員可以在畫面右上角「檢索」下拉選單切換「嵌入模型」（把程序書轉成向量、用來找出相關條文的模型）。選單列出 Ollama 上已安裝、具備 embedding 能力的模型，並標示該模型的索引是否已就緒。
 
 - **切換時會做什麼**：每個模型有自己的索引，互不覆蓋。目標模型的索引已就緒（且與目前文件一致）時，切換只要幾秒；沒有索引或文件有變動時，會用新模型重建索引（21 份、1,815 區塊約 1 到 2.5 分鐘）。重建期間所有人不能查詢，有人正在分析或排隊時會拒絕切換。切換後查詢快取清空。
 - **原模型的索引保留**：切回去不必重建。在 A 模型使用期間匯入或刪除的文件，只會反映到 A 的索引；切到 B 時系統用檔案指紋發現 B 已過期，會自動重建。
 - **記住選擇**：選擇存在資料卷的 `embed_model.txt`，重啟後沿用；環境變數 `EMBED_MODEL` 只是沒有這個檔案時的預設值。
-- **每個模型各自的設定**：查詢前綴（arctic-embed2 要求查詢前加 `query: `，文件不加）、「程序書沒寫」的距離門檻、快取相似度門檻。這些數字的尺度因模型而異，不能共用，已內建 bge-m3 與 arctic-embed2 的校準值；其他模型會沿用 bge-m3 的數字並在畫面標示為未校準，請先用 `probe_floor.py` 校準。
+- **每個模型各自的設定**：查詢前綴（arctic-embed2 要求查詢前加 `query: `，文件不加）、「程序書沒寫」的距離門檻、快取相似度門檻。這些數字的尺度因模型而異，不能共用，已內建 arctic-embed2 與 bge-m3 的校準值；其他模型會沿用 bge-m3 的數字並在畫面標示為未校準，請先用 `probe_floor.py` 校準。
 
 **實測比較**（同一批 21 份程序書、1,815 區塊；64 個題目，其中 22 題只問資訊安全政策一份文件，42 題橫跨 16 份文件，命中要求「文件編號與條號都對」；本機 Ollama、Apple 晶片，測試時記憶體吃緊，速度數字有波動）：
 
-| 項目 | bge-m3 | snowflake-arctic-embed2 |
+| 項目 | bge-m3（原預設） | snowflake-arctic-embed2（現預設） |
 |---|---|---|
 | 規格 | 568M 參數、1024 維、F16、上下文 8192 | 相同（兩者同為 XLM-R 大型架構，arctic 以 bge-m3 的預訓練為基礎） |
 | 載入記憶體 | 689 MB | 689 MB |
@@ -175,7 +176,7 @@ docker exec -it isms-search python audit_web.py --add-user admin --role admin
 - **查詢前綴要加**：arctic 不加 `query: ` 時 Hit@5 下降（向量檢索 81% 對 86%）。已內建，使用者不用處理。
 - **範圍外判斷較可靠**：arctic 的距離把「程序書有寫」和「程序書沒寫」分得比較開（間隔約 0.12，bge-m3 約 0.02）。以 bge-m3 目前的 0.89 門檻，這批題目中有 2 題範圍內的問題會被誤判為「查無」（最近距離 0.893 與 0.91）。arctic 的門檻設在 1.35（反向）與 1.20（正向），這批題目沒有誤判。
 - **快取門檻**：兩者的相似度數字尺度不同。arctic 的換句話說相似度整體偏低，在 90% 門檻下較少命中，但同主題不同問題的相似度也沒有超過 0.70，所以放寬到 86% 左右仍然安全（本版維持 90%，可用 `ISMS_CACHE_SIMILARITY` 調整）。數字、頻率、否定詞、條號必須相同才用快取的防護對兩個模型都有效。
-- **取捨**：換模型要重建索引、佔用兩份索引空間（各約 30 MB）、Ollama 要多載入一個 689 MB 的模型；兩個模型都載入時記憶體約多 0.7 GB。若沒有遇到 bge-m3 的「查無」誤判，沒有必要換。
+- **取捨**：換模型要重建索引、佔用兩份索引空間（各約 30 MB）、Ollama 要多載入一個 689 MB 的模型；兩個模型都載入時記憶體約多 0.7 GB。改用 arctic 的理由是命中率略好、範圍外判斷更可靠；代價是這幾項。想退回 bge-m3，在畫面切換即可（它的索引若還在，幾秒就切回）。
 
 ## 多人同時查詢：排隊與快取
 
@@ -199,7 +200,7 @@ docker exec -it isms-search python audit_web.py --add-user admin --role admin
 - 所以預設維持 1：排隊讓先到的人先拿到答案。只有在機器記憶體與算力有餘裕（例如獨立 GPU）時才建議開並行，請用自己的機器實測。
 
 **語意快取**
-- 提問與先前提問的語意相似度（bge-m3 向量的餘弦）≥ 90%（`ISMS_CACHE_SIMILARITY`）時，直接回傳先前的答案，不排隊也不呼叫 LLM（約 0.1 秒），畫面以黃色橫幅標明「⚡ 這是快取答案」，並顯示相似的先前提問、相似度與產生時間；複製與匯出的內容也會註明。橫幅上的「略過快取，重新分析」可強制重新分析，新答案會取代舊快取。
+- 提問與先前提問的語意相似度（嵌入模型向量的餘弦）≥ 90%（`ISMS_CACHE_SIMILARITY`）時，直接回傳先前的答案，不排隊也不呼叫 LLM（約 0.1 秒），畫面以黃色橫幅標明「⚡ 這是快取答案」，並顯示相似的先前提問、相似度與產生時間；複製與匯出的內容也會註明。橫幅上的「略過快取，重新分析」可強制重新分析，新答案會取代舊快取。
 - 快取只在「模式、模型、檢索範圍都相同」時使用。匯入、刪除、重建索引後自動清空；預設保留 24 小時（`ISMS_CACHE_TTL_HOURS`）、最多 500 筆（`ISMS_CACHE_MAX`）。快取在記憶體中，容器重啟後清空。所有使用者共用。管理員可在「連線設定」按「清除查詢快取」。`ISMS_CACHE=0` 關閉。
 - **安全防護**：向量相似度分不出數字與否定。實測「每半年檢討一次是否合規」與「每三年檢討一次是否合規」的相似度是 0.91，「弱點掃描三年做一次」與「每年做一次」是 0.94，但合規判定會相反。所以兩個提問的**數字（含中文數字）、頻率用語（每年、半年…）、是否帶否定詞、條號**必須完全相同才會使用快取，否則一律重新分析。
 - **限制**：90% 是嚴格的門檻，一般換句話說（例如「資訊安全政策多久需要檢討一次」對「政策多久要檢討一次」是 0.85）不一定命中；錯字、同義詞較多時命中率有限。快取答案是先前 LLM 的輸出，若當時答錯，相似問題會拿到同樣的錯答案，這時請用「略過快取」。
@@ -352,7 +353,7 @@ docker run -d --name isms-search --restart unless-stopped \
 | 變數 | 預設 | 說明 |
 |---|---|---|
 | `OLLAMA_HOST_URL` | `http://host.docker.internal:11434` | Ollama 位址 |
-| `EMBED_MODEL` | `bge-m3` | 嵌入模型的預設值；管理員在畫面上切換後以畫面為準（存在 `embed_model.txt`）。每個模型各有索引，見「切換嵌入模型」 |
+| `EMBED_MODEL` | `snowflake-arctic-embed2` | 嵌入模型的預設值（從舊版升級、而且只有 bge-m3 的索引時，會繼續使用 bge-m3，直到管理員在畫面切換）；管理員在畫面上切換後以畫面為準（存在 `embed_model.txt`）。每個模型各有索引，見「切換嵌入模型」 |
 | `AUDIT_BASE_DIR` | `/data`（映像內） | 程序書、索引、帳號、憑證、記錄的存放位置 |
 | `ISMS_HTTPS` / `ISMS_REQUIRE_AUTH` | `1`（映像內） | 啟用 HTTPS / 強制登入 |
 | `ISMS_TLS_CERT` / `ISMS_TLS_KEY` / `ISMS_TLS_HOSTS` | — | 自備憑證、自簽憑證要包含的名稱 |
@@ -444,6 +445,6 @@ python3 audit_web_lite.py --host 0.0.0.0   # 區網內任何人都能檢索、�
 
 本專案**尚未指定授權條款**（預設保留所有權利）。使用到的主要元件各有授權，請自行確認並遵守：
 
-- 模型：Ollama、bge-m3；**Llama 3.1 / 3.2 適用 Meta 的 Llama Community License**（模型不含在本專案內，由使用者自行下載）。
+- 模型：Ollama、snowflake-arctic-embed2（可切換為 bge-m3）；**Llama 3.1 / 3.2 適用 Meta 的 Llama Community License**（模型不含在本專案內，由使用者自行下載）。
 - Python 套件：chromadb、requests、cryptography、pypdfium2、Pillow、openpyxl、xlrd、defusedxml。
 - 系統套件（Docker 映像內）：Tesseract OCR 與繁體中文語言資料。
