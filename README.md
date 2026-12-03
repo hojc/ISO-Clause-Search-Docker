@@ -3,7 +3,7 @@
 提醒：標準程序書禁止上傳雲端AI！
 BEWARE：ISO Standard DO NOT UPLOAD the Cloud AI！
 
-在自己的電腦上，用本機 Ollama（llama3.1 與 bge-m3）檢索 ISMS 程序書條文，
+在自己的電腦上，用本機 Ollama（llama3.1 與 bge-m3/snowflake-arctic-embed2）檢索 ISMS 程序書條文，
 並判定稽核情境是否合規的網頁服務。
 以 Docker 封裝，
 程序書文檔與向量索引都留在本機端，
