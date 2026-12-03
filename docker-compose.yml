@@ -11,6 +11,10 @@ services:
       ISMS_HTTPS: "1"                 # 啟用 HTTPS (沒有提供憑證時自動產生自簽憑證)
       ISMS_REQUIRE_AUTH: "1"          # 強制登入
       TZ: "Asia/Taipei"               # 稽核記錄的時區
+      # --- 多人同時查詢 (見 README「多人同時查詢:排隊與快取」) ---
+      # ISMS_MAX_PARALLEL: "1"        # 同時分析人數;要開大於 1,Ollama 也要設 OLLAMA_NUM_PARALLEL 成相同數字
+      # ISMS_MAX_QUEUE: "20"          # 最多排隊人數
+      # ISMS_CACHE_SIMILARITY: "0.90" # 語意快取相似度門檻;ISMS_CACHE: "0" 可關閉快取
       # --- 區網使用時才需要 (同時要把上面 ports 改成 "8765:8765") ---
       # ISMS_ALLOW_IP_HOSTS: "1"                       # 允許用任何 IP 連線 (電腦 IP 會變動時用這個)
       # ISMS_ALLOWED_HOSTS: "電腦名稱.local"             # 允許用名稱連線 (逗號分隔)

@@ -58,6 +58,10 @@ hr{border:0;border-top:1px solid var(--line);margin:12px 0 0;width:100%}
 .chead .doc{font-weight:700}
 .chead .acts{margin-left:auto;display:flex;gap:6px}
 .path{padding:6px 16px 0;color:var(--sub);font-size:12px}
+.cachebar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fef3c7;color:#78350f;border:1px solid #f59e0b;border-left:5px solid #f59e0b;border-radius:10px;padding:9px 14px;margin:0 0 12px;font-size:13px}
+.cachebar b{font-size:14px} .cachebar .grow{flex:1;min-width:200px}
+.qbox{border:1px dashed var(--line);border-radius:10px;padding:18px 16px;color:var(--ink);background:var(--soft)}
+.qbox .big{font-size:18px;font-weight:800;margin-bottom:6px} .qbox .sub{color:var(--sub);font-size:13px}
 .clause{padding:8px 16px 10px;white-space:pre-wrap;word-break:break-word;font-size:calc(var(--fs) + 1px);user-select:text;cursor:text}
 .clause.collapsed{padding-bottom:0;margin-bottom:10px;display:-webkit-box;-webkit-line-clamp:8;-webkit-box-orient:vertical;overflow:hidden}
 .more{display:block;margin:0 14px 10px auto}
@@ -223,7 +227,7 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
   <h3>🌐 目前的連線設定</h3>
   <div class="sub" style="margin-bottom:10px">唯讀。要修改請調整啟動設定 (環境變數) 後重新建立容器;資料卷內的程序書與帳號不受影響。</div>
   <div id="setBody" style="max-height:62vh;overflow:auto"></div>
-  <div class="btns"><button class="btn" id="setCopy">📋 複製設定摘要</button><button class="btn" id="setClose">關閉</button></div>
+  <div class="btns"><button class="btn" id="setCache">🧹 清除查詢快取</button><button class="btn" id="setCopy">📋 複製設定摘要</button><button class="btn" id="setClose">關閉</button></div>
 </dialog>
 <dialog id="dlgJob">
   <h3 id="jobTitle">處理中…</h3>
@@ -372,12 +376,18 @@ function verdictCard(raw){
   c.appendChild(el('div','note','※ AI 判定僅供初判，請對照條文原文複核。'));
   return c;
 }
-function renderResult(raw, mode, query, model, elapsed){
+function renderResult(raw, mode, query, model, elapsed, cached){
   clearResults();
   raw = raw.replace(/<think>[\s\S]*?(<\/think>|$)/gi,'').trim();
-  st.last={raw,mode,query,model,elapsed};
-  const meta=`${mode==='search'?'反向檢索':'正向查核'} · ${model} · ${elapsed.toFixed(1)} 秒`;
+  st.last={raw,mode,query,model,elapsed,cached:cached||null};
+  const meta=`${mode==='search'?'反向檢索':'正向查核'} · ${model} · `+(cached?'⚡ 快取答案':`${elapsed.toFixed(1)} 秒`);
   const box=$('#results'); let collapsible_=false;
+  if(cached){
+    const bar=el('div','cachebar'); const tx=el('div','grow');
+    tx.appendChild(el('b','','⚡ 這是快取答案'));
+    tx.appendChild(el('div','',`與先前提問「${cached.query.length>40?cached.query.slice(0,40)+'…':cached.query}」${cached.exact?'相同':'相似度 '+Math.round(cached.similarity*100)+'%'},${fmtAge(cached.age_seconds)}產生,沒有重新分析。`));
+    bar.appendChild(tx); const b=el('button','btn mini','🔄 略過快取,重新分析'); b.onclick=()=>run(true); bar.appendChild(b); box.appendChild(bar);
+  }
   if(raw.includes('【判定結果】')){ box.appendChild(verdictCard(raw)); $('#sum').textContent=meta; collapsible_=true; }
   else if(raw.includes('【文件出處】')){
     const blocks=raw.split('【文件出處】').slice(1).map(b=>'【文件出處】'+b.trim()).filter(b=>b.length>8);
@@ -392,9 +402,11 @@ function renderResult(raw, mode, query, model, elapsed){
   $('#bCopyAll').disabled=$('#bExport').disabled=$('#bTop').disabled=false; $('#bToggle').disabled=!collapsible_;
   st.collapsed=true; $('#bToggle').textContent='⇕ 全部展開'; box.scrollTop=0;
 }
+function fmtAge(sec){ sec=Math.max(0,sec|0); if(sec<90) return '約 '+sec+' 秒前'; if(sec<5400) return Math.round(sec/60)+' 分鐘前'; return Math.round(sec/3600)+' 小時前'; }
 function plainText(){
   if(!st.last) return ''; const L=st.last;
-  return `提問：${L.query}\n模式：${L.mode==='search'?'反向檢索':'正向查核'}　模型：${L.model}　時間：${new Date().toLocaleString('zh-TW')}\n${'='.repeat(40)}\n\n`
+  const cn=L.cached?`【快取答案】與先前提問「${L.cached.query}」${L.cached.exact?'相同':'相似度 '+Math.round(L.cached.similarity*100)+'%'},${fmtAge(L.cached.age_seconds)}產生,非即時分析\n`:'';
+  return `提問：${L.query}\n模式：${L.mode==='search'?'反向檢索':'正向查核'}　模型：${L.model}　時間：${new Date().toLocaleString('zh-TW')}\n${cn}${'='.repeat(40)}\n\n`
    + L.raw.replace(/【文件出處】/g,'■ 出處：').replace(/【章節路徑】/g,'  章節：').replace(/【來源】/g,'  來源：').replace(/【條款原文】/g,'  原文：');
 }
 
@@ -403,27 +415,31 @@ function setBusy(b){
   st.busy=b; $('#bGo').disabled=b||!st.canRun; $('#bStop').disabled=!b; $('#bar').style.display=b?'block':'none';
   ['bImport','bImportDir','bDelete','bReindex','bUsers'].forEach(i=>$('#'+i).disabled=b);
 }
-async function run(){
-  if(st.busy) return;
+async function run(noCache){
+  if(st.busy) return; noCache=(noCache===true);
   const q=$('#q').value.trim(); if(!q){ toast('請先輸入提問'); $('#q').focus(); return; }
   const model=$('#model').value; const mode=st.mode;
   saveHist(q); setBusy(true); clearResults(); $('#sum').textContent='分析中…';
   const live=el('div','empty','🔎 檢索條文中…'); $('#results').appendChild(live);
-  const t0=Date.now(); st.ctrl=new AbortController();
+  const t0=Date.now(); st.ctrl=new AbortController(); st.qid=Math.random().toString(36).slice(2)+Date.now().toString(36);
   try{
-    const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,query:q,model,folders:st.scope||undefined}),signal:st.ctrl.signal});
+    const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,query:q,model,folders:st.scope||undefined,qid:st.qid,no_cache:noCache||undefined}),signal:st.ctrl.signal});
     if(r.status===401){ location.href='/login'; return; }
     if(!r.ok){ const j=await r.json().catch(()=>({})); throw new Error(j.error||('HTTP '+r.status)); }
-    const rd=r.body.getReader(); const dec=new TextDecoder(); let buf='', got=false;
+    const rd=r.body.getReader(); const dec=new TextDecoder(); let buf='', got=false, queued=false;
     while(true){
       const {done,value}=await rd.read(); if(done) break;
       buf+=dec.decode(value,{stream:true}); let i;
       while((i=buf.indexOf('\n'))>=0){
         const line=buf.slice(0,i); buf=buf.slice(i+1); if(!line.trim()) continue;
         const m=JSON.parse(line);
-        if(m.stage){ live.textContent=m.stage; $('#stat').textContent=m.stage; }
+        if(m.queue){ showQueue(live,m.queue); }
+        else if(m.stage){ queued=false; live.className='empty'; live.textContent=m.stage; $('#stat').textContent=m.stage; }
         else if(m.progress){ live.textContent=`🤖 ${model} 分析中…（已產生 ${m.progress} 字元）`; }
-        else if(m.result!==undefined){ got=true; renderResult(m.result,mode,q,model,m.elapsed); $('#stat').textContent=`✅ 分析完成（${m.elapsed.toFixed(1)} 秒）`; }
+        else if(m.error){ throw new Error(m.error); }
+        else if(m.cancelled){ got=true; clearResults(); $('#sum').textContent='已中止'; $('#stat').textContent='🛑 已取消排隊'; }
+        else if(m.result!==undefined){ got=true; renderResult(m.result,mode,q,model,m.elapsed,m.cached);
+          $('#stat').textContent=m.cached?'⚡ 快取答案（沒有重新分析）':`✅ 分析完成（${m.elapsed.toFixed(1)} 秒${m.waited>=1?`,排隊 ${m.waited.toFixed(0)} 秒`:''}）`; }
       }
     }
     if(!got) throw new Error('連線中斷，未取得結果');
@@ -432,7 +448,16 @@ async function run(){
     else { clearResults(); $('#results').appendChild(el('div','empty','發生錯誤：'+e.message)); $('#sum').textContent='發生錯誤'; }
   }finally{ setBusy(false); st.ctrl=null; }
 }
-async function stop(){ try{ await api('/api/cancel',{}); }catch(e){} if(st.ctrl) st.ctrl.abort(); }
+function showQueue(live,q){
+  live.className='qbox';
+  const eta=q.eta?`預估再等約 ${q.eta>=90?Math.round(q.eta/60)+' 分鐘':q.eta+' 秒'}`:'';
+  live.innerHTML='';
+  live.appendChild(el('div','big',`⏳ 排隊中：前面還有 ${q.ahead} 人`));
+  live.appendChild(el('div','sub',`你是第 ${q.position} 位等候。目前 ${q.running} 人分析中(同時最多 ${q.slots} 人),${q.waiting} 人排隊。${eta}`));
+  live.appendChild(el('div','sub','輪到你時會自動開始,不用重新送出。可按「停止」取消排隊。'));
+  $('#stat').textContent=`⏳ 排隊中,前面還有 ${q.ahead} 人`;
+}
+async function stop(){ try{ await api('/api/cancel',{qid:st.qid}); }catch(e){} if(st.ctrl) st.ctrl.abort(); }
 
 /* ---------- 匯入 / 刪除 / 重建索引 ---------- */
 function showJob(j, title, agg){
@@ -695,6 +720,7 @@ async function showSettings(){
 $('#bSettings').onclick=showSettings;
 $('#setClose').onclick=()=>$('#dlgSet').close();
 $('#setCopy').onclick=()=>copy(setText,'設定摘要');
+$('#setCache').onclick=async()=>{ try{ const r=await api('/api/cache/clear',{}); toast(`已清除 ${r.cleared} 筆快取`); showSettings(); }catch(e){ toast('⚠ '+e.message); } };
 
 /* ---------- 事件 ---------- */
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{

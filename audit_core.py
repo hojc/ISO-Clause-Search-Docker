@@ -942,6 +942,10 @@ class OllamaEmbedding(embedding_functions.EmbeddingFunction):
 # ==========================================
 # 核心檢索與 LLM
 # ==========================================
+def _no_stage(_s):
+    pass
+
+
 class AuditComplianceSystem:
     def __init__(self):
         self.chroma_client = chromadb.PersistentClient(path=DB_PATH)
@@ -949,15 +953,52 @@ class AuditComplianceSystem:
         self.collection = self.chroma_client.get_or_create_collection(
             name=COLLECTION_NAME, embedding_function=self.embedding_fn)
         os.makedirs(DOCS_DIR, exist_ok=True)
+        # 以下四個「每次查詢的狀態」存在執行緒區域變數,多人同時查詢時各查詢互不干擾 (見下方 property)
+        self._tls = threading.local()
         self.scope_folders = None            # 檢索範圍:None = 全部目錄;否則為目錄名稱集合 ("" 代表根目錄)
         self._ensure_folder_meta()
-        self.cancel_event = threading.Event()
         self.http = requests.Session()
         self._corpus = None        # 關鍵字檢索用的記憶體快取
         self._bm25 = None
-        self.last_best_distance = 0.0
-        self.stage = lambda s: None          # GUI 掛上後,顯示目前進行到哪一步
+        self._corpus_lock = threading.Lock()
+        self.index_version = 0               # 索引每變動一次加 1;查詢快取依此判斷是否過期
         self._lock = threading.Lock()
+
+    # ---------- 每次查詢獨立的狀態 (執行緒區域) ----------
+    @property
+    def scope_folders(self):
+        return getattr(self._tls, "scope", None)
+
+    @scope_folders.setter
+    def scope_folders(self, value):
+        self._tls.scope = value
+
+    @property
+    def cancel_event(self):
+        ev = getattr(self._tls, "cancel", None)
+        if ev is None:
+            ev = self._tls.cancel = threading.Event()
+        return ev
+
+    @cancel_event.setter
+    def cancel_event(self, ev):
+        self._tls.cancel = ev
+
+    @property
+    def stage(self):
+        return getattr(self._tls, "stage", _no_stage)
+
+    @stage.setter
+    def stage(self, fn):
+        self._tls.stage = fn
+
+    @property
+    def last_best_distance(self):
+        return getattr(self._tls, "best_distance", 0.0)
+
+    @last_best_distance.setter
+    def last_best_distance(self, v):
+        self._tls.best_distance = v
 
     # ---------- 索引管理 ----------
     def is_db_ready(self):
@@ -969,16 +1010,20 @@ class AuditComplianceSystem:
     def _invalidate(self):
         self._corpus = None
         self._bm25 = None
+        self.index_version += 1
 
     def _load_corpus(self):
         if self._corpus is None:
-            data = self.collection.get(include=["documents", "metadatas"])
-            self._corpus = [
-                {"id": i, "doc": d, "meta": m or {}}
-                for i, d, m in zip(data["ids"], data["documents"], data["metadatas"])
-            ]
-            self._bm25 = BM25([tokenize((r["meta"].get("path", "") + " " + split_doc(r["doc"])[1]))
-                               for r in self._corpus])
+            with self._corpus_lock:          # 多個查詢同時進來時只建一次
+                if self._corpus is None:
+                    data = self.collection.get(include=["documents", "metadatas"])
+                    corpus = [
+                        {"id": i, "doc": d, "meta": m or {}}
+                        for i, d, m in zip(data["ids"], data["documents"], data["metadatas"])
+                    ]
+                    self._bm25 = BM25([tokenize((r["meta"].get("path", "") + " " + split_doc(r["doc"])[1]))
+                                       for r in corpus])
+                    self._corpus = corpus
         return self._corpus
 
     def _ensure_folder_meta(self):

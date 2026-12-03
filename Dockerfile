@@ -21,7 +21,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY audit_core.py audit_auth.py audit_web.py healthcheck.py ./
+COPY audit_core.py audit_queue.py audit_auth.py audit_web.py healthcheck.py ./
 COPY web ./web
 
 # 程序書、向量索引、帳號 (users.json)、憑證 (tls/)、稽核記錄 (access.log) 都放在 /data

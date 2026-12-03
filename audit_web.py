@@ -36,6 +36,7 @@ import requests
 
 import audit_auth as auth
 import audit_core as core
+import audit_queue as aq
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
@@ -44,12 +45,23 @@ MAX_UPLOAD = 50 * 1024 * 1024          # 單檔上限 50 MB (掃描 PDF 常有�
 MAX_BATCH = 64 * 1024 * 1024           # 單次請求的總大小上限 64 MB (網頁會自動分批)
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
 COOKIE = "isms_session"
-ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete", "/api/users/save", "/api/users/delete"}
+ADMIN_PATHS = {"/api/reindex", "/api/import", "/api/delete", "/api/users/save", "/api/users/delete", "/api/cache/clear"}
 MAX_USERS = 200
 
 system = None
-query_lock = threading.Lock()           # Ollama 一次只處理一個查詢
-query_owner = {"user": ""}
+
+
+def _env_num(name, default, cast=int):
+    try:
+        return cast(os.environ.get(name, default))
+    except ValueError:
+        return cast(default)
+
+
+# 同時分析人數要與 Ollama 的 OLLAMA_NUM_PARALLEL 一致 (預設 1);超過的人在這裡排隊並看得到前面還有幾人
+SCHED = aq.QueryScheduler(slots=_env_num("ISMS_MAX_PARALLEL", 1), max_queue=_env_num("ISMS_MAX_QUEUE", 20),
+                          max_wait=_env_num("ISMS_QUEUE_TIMEOUT", 900, float))
+CACHE = None                             # 語意快取;系統啟動後建立 (需要嵌入模型)
 job = {"running": False, "name": "", "message": "", "ok": True}
 job_lock = threading.Lock()
 
@@ -117,7 +129,8 @@ def status_payload(sess):
     except Exception:
         chunks = 0
     out = {"docs": docs, "folders": system.list_folders(), "chunks": chunks, "ready": chunks > 0, "job": dict(job),
-           "busy": query_lock.locked(),
+           "busy": SCHED.stats()["running"] > 0, "queue": SCHED.stats(),
+           "cache": CACHE.stats() if CACHE else {"enabled": False},
            "auth": {"enabled": not sess.get("anon"), "user": "" if sess.get("anon") else sess["user"],
                     "role": sess["role"]}}
     out.update(ollama_state())
@@ -235,6 +248,14 @@ def settings_payload(client_ip, host_header):
                 "ISMS_ALLOW_IP_HOSTS", "ok" if ip_eff else ("warn" if CFG["allow_ip"] else "info")),
             row("允許的主機名稱", "、".join(local_names + extra_names), "ISMS_ALLOWED_HOSTS", "info"),
             row("真實來源位址", "由代理提供 (PROXY protocol)" if CFG["proxy_protocol"] else "直接連線位址", "ISMS_PROXY_PROTOCOL", "info")]},
+        {"title": "多人同時查詢", "rows": [
+            row("同時分析人數", f"{SCHED.slots} 人 (其餘排隊;需與 Ollama 的 OLLAMA_NUM_PARALLEL 一致)", "ISMS_MAX_PARALLEL", "info"),
+            row("最多排隊人數", f"{SCHED.max_queue} 人,超過會被拒絕;排隊逾 {SCHED.max_wait / 60:g} 分鐘放棄", "ISMS_MAX_QUEUE / ISMS_QUEUE_TIMEOUT", "info"),
+            row("目前狀態", f"分析中 {SCHED.stats()['running']} 人、排隊 {SCHED.stats()['waiting']} 人", "", "info"),
+            row("語意快取", (f"啟用:相似度 >= {CACHE.threshold * 100:.0f}% 直接回答並標明為快取;保留 {CACHE.ttl / 3600:g} 小時,最多 {CACHE.max_entries} 筆"
+                           if CACHE and CACHE.enabled else "關閉"), "ISMS_CACHE / ISMS_CACHE_SIMILARITY / ISMS_CACHE_TTL_HOURS", "info"),
+            row("快取使用情形", (f"目前 {CACHE.stats()['entries']} 筆,命中 {CACHE.stats()['hits']} 次、未命中 {CACHE.stats()['misses']} 次;"
+                              "匯入、刪除或重建索引後自動清空") if CACHE and CACHE.enabled else "—", "", "info")]},
         {"title": "目前這個連線與記錄", "rows": [
             row("伺服器看到你的位址", client_ip + ("　(看起來是 Docker 閘道,不是你的真實位址)" if docker_gw and not CFG["proxy_protocol"] else ""),
                 "", "warn" if docker_gw and not CFG["proxy_protocol"] else "info"),
@@ -444,11 +465,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/query":
                 return self._query(data, sess)
             if path == "/api/cancel":
-                if (query_lock.locked() and query_owner["user"] and sess["role"] != "admin"
-                        and query_owner["user"].lower() != sess["user"].lower()):
+                qid = str(data.get("qid", ""))[:64]
+                if not qid:                                  # 舊版前端:取消自己所有的查詢
+                    SCHED.cancel_user(sess["user"])
+                    return self._send(200, {"ok": True})
+                r = SCHED.cancel(qid, sess["user"], sess["role"] == "admin")
+                if r == "forbidden":
                     return self._send(403, {"error": "這個查詢不是你送出的"})
-                system.cancel_event.set()
-                return self._send(200, {"ok": True})
+                return self._send(200, {"ok": True, "found": r == "ok"})
+            if path == "/api/cache/clear":
+                n = CACHE.clear() if CACHE else 0
+                audit("cache_cleared", sess["user"], self._ip(), entries=n)
+                return self._send(200, {"ok": True, "cleared": n})
             if path == "/api/reindex":
                 audit("reindex", sess["user"], self._ip())
                 ok = start_job("重建索引", system.init_all_documents)
@@ -614,52 +642,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "檢索範圍包含不存在的目錄,請重新整理頁面"})
             if not scope:
                 scope = None
-        if not query_lock.acquire(blocking=False):
-            return self._send(409, {"error": "目前有另一個查詢進行中,請稍候再試"})
-        query_owner["user"] = sess["user"]
-        system.scope_folders = scope
-        audit("query", sess["user"], self._ip(), mode=mode, model=model,
-              scope="all" if scope is None else f"{len(scope)} folders")
-        # NDJSON 串流:{"stage":..} / {"progress":n} ... 最後 {"result":..,"elapsed":..}
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        alive = {"ok": True}
-
-        def emit(obj):
-            if not alive["ok"]:
-                return
-            try:
-                self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                alive["ok"] = False
-                system.cancel_event.set()        # 使用者關掉頁面 → 中止 LLM
-        last = {"t": 0.0}
-
-        def progress(text):
-            now = time.time()
-            if now - last["t"] > 0.3:
-                last["t"] = now
-                emit({"progress": len(text)})
-        try:
-            system.cancel_event.clear()
-            system.stage = lambda s: emit({"stage": s})
-            t0 = time.time()
-            fn = system.search_reverse if mode == "search" else system.verify_forward
-            try:
-                res = fn(question, model, progress)
-            except Exception as e:
-                res = f"發生錯誤:{e}"
-            emit({"result": res, "elapsed": round(time.time() - t0, 2), "mode": mode, "model": model})
-        finally:
-            system.stage = lambda s: None
-            system.scope_folders = None
-            query_owner["user"] = ""
-            query_lock.release()
+        qid = str(data.get("qid", ""))[:64] or None
+        user, ip = sess["user"], self._ip()
+        scope_txt = "all" if scope is None else f"{len(scope)} folders"
+        aq.serve_query(
+            self, system, SCHED, CACHE, mode=mode, question=question, model=model, scope=scope, user=user, qid=qid,
+            no_cache=bool(data.get("no_cache")),
+            audit=lambda **d: audit("query", user, ip, mode=mode, model=model, scope=scope_txt, **d))
 
 
 class Server(ThreadingHTTPServer):
@@ -809,6 +798,11 @@ def main():
         CFG["tls"] = True
 
     system = core.AuditComplianceSystem()
+    global CACHE
+    CACHE = aq.SemanticCache(
+        system.embedding_fn, threshold=_env_num("ISMS_CACHE_SIMILARITY", 0.90, float),
+        max_entries=_env_num("ISMS_CACHE_MAX", 500), ttl_seconds=_env_num("ISMS_CACHE_TTL_HOURS", 24, float) * 3600,
+        enabled=os.environ.get("ISMS_CACHE", "1") != "0")
     local_only = a.host in ("127.0.0.1", "localhost", "::1")
     if not local_only:
         if not auth_enabled():
@@ -832,6 +826,8 @@ def main():
           f"　真實來源位址:{'由代理 (PROXY protocol) 提供' if CFG['proxy_protocol'] else '直接連線位址'}")
     if fp:
         print(f"  自簽憑證指紋 (SHA-256):{fp}\n  瀏覽器會顯示「不安全」警告,核對指紋後可繼續;或改用 --cert/--key 提供公司憑證。")
+    print(f"  同時分析:{SCHED.slots} 人 (其餘排隊,最多 {SCHED.max_queue} 人)"
+          f"　語意快取:{'相似度 >= %.0f%%' % (CACHE.threshold * 100) if CACHE.enabled else '關閉'}")
     print("關閉此視窗或按 Ctrl+C 即可結束。")
     if not a.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

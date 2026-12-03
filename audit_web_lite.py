@@ -28,6 +28,7 @@ from urllib.parse import urlparse, parse_qs
 import requests
 
 import audit_core as core
+import audit_queue as aq
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
@@ -35,7 +36,19 @@ MAX_UPLOAD = 50 * 1024 * 1024
 MAX_BATCH = 64 * 1024 * 1024
 
 system = None
-query_lock = threading.Lock()           # Ollama 一次只處理一個查詢
+
+
+def _env_num(name, default, cast=int):
+    try:
+        return cast(os.environ.get(name, default))
+    except ValueError:
+        return cast(default)
+
+
+# 同時分析人數要與 Ollama 的 OLLAMA_NUM_PARALLEL 一致 (預設 1);超過的人排隊並看得到前面還有幾人
+SCHED = aq.QueryScheduler(slots=_env_num("ISMS_MAX_PARALLEL", 1), max_queue=_env_num("ISMS_MAX_QUEUE", 20),
+                          max_wait=_env_num("ISMS_QUEUE_TIMEOUT", 900, float))
+CACHE = None
 job = {"running": False, "name": "", "message": "", "ok": True}
 job_lock = threading.Lock()
 
@@ -81,7 +94,8 @@ def status_payload():
     except Exception:
         chunks = 0
     out = {"docs": docs, "folders": system.list_folders(), "chunks": chunks, "ready": chunks > 0, "job": dict(job),
-           "busy": query_lock.locked(),
+           "busy": SCHED.stats()["running"] > 0, "queue": SCHED.stats(),
+           "cache": CACHE.stats() if CACHE else {"enabled": False},
            "auth": {"enabled": False, "user": "", "role": "admin"}}
     out.update(ollama_state())
     return out
@@ -139,8 +153,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/query":
                 return self._query(data)
             if path == "/api/cancel":
-                system.cancel_event.set()
+                qid = str(data.get("qid", ""))[:64]
+                if qid:
+                    SCHED.cancel(qid, is_admin=True)
                 return self._send(200, {"ok": True})
+            if path == "/api/cache/clear":
+                return self._send(200, {"ok": True, "cleared": CACHE.clear() if CACHE else 0})
             if path == "/api/reindex":
                 ok = start_job("重建索引", system.init_all_documents)
                 return self._send(200 if ok else 409, {"started": ok})
@@ -262,46 +280,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "檢索範圍包含不存在的目錄,請重新整理頁面"})
             if not scope:
                 scope = None
-        if not query_lock.acquire(blocking=False):
-            return self._send(409, {"error": "目前有另一個查詢進行中,請稍候再試"})
-        system.scope_folders = scope
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        alive = {"ok": True}
-
-        def emit(obj):
-            if not alive["ok"]:
-                return
-            try:
-                self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                alive["ok"] = False
-                system.cancel_event.set()        # 使用者關掉頁面 → 中止 LLM
-        last = {"t": 0.0}
-
-        def progress(text):
-            now = time.time()
-            if now - last["t"] > 0.3:
-                last["t"] = now
-                emit({"progress": len(text)})
-        try:
-            system.cancel_event.clear()
-            system.stage = lambda s: emit({"stage": s})
-            t0 = time.time()
-            fn = system.search_reverse if mode == "search" else system.verify_forward
-            try:
-                res = fn(question, model, progress)
-            except Exception as e:
-                res = f"發生錯誤:{e}"
-            emit({"result": res, "elapsed": round(time.time() - t0, 2), "mode": mode, "model": model})
-        finally:
-            system.stage = lambda s: None
-            system.scope_folders = None
-            query_lock.release()
+        aq.serve_query(self, system, SCHED, CACHE, mode=mode, question=question, model=model, scope=scope, user="",
+                       qid=str(data.get("qid", ""))[:64] or None, no_cache=bool(data.get("no_cache")))
 
 
 class Server(ThreadingHTTPServer):
@@ -317,6 +297,11 @@ def main():
     a = ap.parse_args()
 
     system = core.AuditComplianceSystem()
+    global CACHE
+    CACHE = aq.SemanticCache(
+        system.embedding_fn, threshold=_env_num("ISMS_CACHE_SIMILARITY", 0.90, float),
+        max_entries=_env_num("ISMS_CACHE_MAX", 500), ttl_seconds=_env_num("ISMS_CACHE_TTL_HOURS", 24, float) * 3600,
+        enabled=os.environ.get("ISMS_CACHE", "1") != "0")
     try:
         httpd = Server((a.host, a.port), Handler)
     except OSError as e:
@@ -325,6 +310,8 @@ def main():
     print(f"ISMS 條文檢索 (精簡版) 已啟動:{url}")
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"⚠️ 已綁定 {a.host}:能連到這台電腦的人都能檢索、匯入、刪除,沒有登入也沒有紀錄。")
+    print(f"同時分析:{SCHED.slots} 人 (其餘排隊,最多 {SCHED.max_queue} 人)"
+          f"　語意快取:{'相似度 >= %.0f%%' % (CACHE.threshold * 100) if CACHE.enabled else '關閉'}")
     print("關閉此視窗或按 Ctrl+C 即可結束。")
     if not a.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

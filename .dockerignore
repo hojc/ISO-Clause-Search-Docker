@@ -1,6 +1,7 @@
 *
 !requirements.txt
 !audit_core.py
+!audit_queue.py
 !audit_auth.py
 !audit_web.py
 !healthcheck.py
