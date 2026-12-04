@@ -19,6 +19,18 @@ import time
 PBKDF2_ITER = 600_000
 MIN_PASSWORD_LEN = 10
 ROLES = ("admin", "user")
+
+
+def _env_days(name, default):
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+PASSWORD_MAX_DAYS = _env_days("ISMS_PASSWORD_MAX_DAYS", 90)          # 密碼使用上限天數;0 = 不強制定期更換
+PASSWORD_WARN_DAYS = 14                                              # 到期前幾天開始提醒
+INITIAL_PASSWORD_DAYS = _env_days("ISMS_INITIAL_PASSWORD_DAYS", 7)   # 管理員給的初始密碼有效天數;0 = 不限
 NAME_RE = re.compile(r'^[A-Za-z0-9._@-]{1,64}$')
 
 
@@ -61,6 +73,43 @@ def check_password_strength(password):
         if not re.search(r'\d', password):
             return "密碼請混合大小寫字母或數字"
     return ""
+
+
+def check_new_password(name, new, current=""):
+    """變更密碼時的檢查:強度、不能與帳號相同 (那是預設密碼)、不能與目前密碼相同。"""
+    problem = check_password_strength(new)
+    if problem:
+        return problem
+    if new.lower() == (name or "").lower():
+        return "新密碼不能與帳號相同"
+    if current and new == current:
+        return "新密碼不能與目前的密碼相同"
+    return ""
+
+
+def password_state(u, now=None):
+    """回傳這個帳號的密碼狀態:
+    required: "" (正常) | "initial" (初始密碼,首次登入必須變更) | "expired" (超過使用期限)
+              | "initial_expired" (初始密碼放太久未使用,需管理員重設)
+    days_left: 距離到期的天數 (不強制定期更換時為 None);expires: 到期日 (YYYY-MM-DD) 或 ""。"""
+    now = now or datetime.datetime.now()
+    try:
+        changed = datetime.datetime.fromisoformat(u.get("pw_changed") or u.get("created") or "")
+    except ValueError:
+        changed = None
+    age = (now - changed).total_seconds() / 86400 if changed else 0
+    days_left, expires = None, ""
+    if PASSWORD_MAX_DAYS and changed:
+        exp = changed + datetime.timedelta(days=PASSWORD_MAX_DAYS)
+        days_left = int((exp - now).total_seconds() // 86400)
+        expires = exp.date().isoformat()
+    required = ""
+    if u.get("must_change"):
+        required = "initial_expired" if (INITIAL_PASSWORD_DAYS and changed and age > INITIAL_PASSWORD_DAYS) else "initial"
+    elif days_left is not None and (now - changed).days >= PASSWORD_MAX_DAYS:
+        required = "expired"
+    return {"required": required, "days_left": days_left, "expires": expires,
+            "changed": changed.isoformat(timespec="seconds") if changed else ""}
 
 
 class UserStore:
@@ -120,7 +169,7 @@ class UserStore:
             self._load()
             return sum(1 for v in self._users.values() if v.get("role") == "admin")
 
-    def set_user(self, name, password, role):
+    def set_user(self, name, password, role, must_change=False):
         if not NAME_RE.match(name or ""):
             raise ValueError("帳號只能用英數字與 . _ @ -,最長 64 字元")
         if role not in ROLES:
@@ -131,8 +180,22 @@ class UserStore:
             if old and old.get("role") == "admin" and role != "admin" and \
                     sum(1 for v in self._users.values() if v.get("role") == "admin") <= 1:
                 raise ValueError("不能把最後一位管理員降為一般使用者")
+            now = datetime.datetime.now().isoformat(timespec="seconds")
             self._users[name.lower()] = {"hash": hash_password(password), "role": role, "name": (old or {}).get("name", name),
-                                         "created": (old or {}).get("created") or datetime.datetime.now().isoformat(timespec="seconds")}
+                                         "created": (old or {}).get("created") or now,
+                                         "pw_changed": now, "must_change": bool(must_change)}
+            self._save()
+
+    def set_password(self, name, password, must_change=False):
+        """只換密碼,保留角色與其他欄位;記錄變更時間 (用來計算 90 天期限)。"""
+        with self._lock:
+            self._load()
+            u = self._users.get((name or "").lower())
+            if not u:
+                raise ValueError("找不到該帳號")
+            u["hash"] = hash_password(password)
+            u["pw_changed"] = datetime.datetime.now().isoformat(timespec="seconds")
+            u["must_change"] = bool(must_change)
             self._save()
 
     def set_role(self, name, role):

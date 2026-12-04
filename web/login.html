@@ -53,7 +53,7 @@ $('#f').addEventListener('submit',async e=>{
   try{
     const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#u').value,password:$('#p').value})});
     const j=await r.json().catch(()=>({}));
-    if(r.ok){ location.href='/'; return; }
+    if(r.ok){ location.href=j.password_change?'/change-password':'/'; return; }
     m.textContent=j.error||('登入失敗 (HTTP '+r.status+')'); $('#p').value=''; $('#p').focus();
     if(r.status===429&&j.retry){ lock(j.retry); return; }
     if(j.no_users){ m.className='info'; return; }

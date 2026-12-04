@@ -133,7 +133,10 @@ def status_payload(sess):
            "busy": SCHED.stats()["running"] > 0, "queue": SCHED.stats(),
            "cache": CACHE.stats() if CACHE else {"enabled": False},
            "auth": {"enabled": not sess.get("anon"), "user": "" if sess.get("anon") else sess["user"],
-                    "role": sess["role"]}}
+                    "role": sess["role"],
+                    "password": {"days_left": (sess.get("pw") or {}).get("days_left"),
+                                 "expires": (sess.get("pw") or {}).get("expires", ""),
+                                 "max_days": auth.PASSWORD_MAX_DAYS, "warn_days": auth.PASSWORD_WARN_DAYS}}}
     out.update(ollama_state())
     try:
         out["embed"] = system.embed_overview()
@@ -146,9 +149,12 @@ def users_payload(sess):
     rows = []
     for key, role in users.list():
         u = users.get(key) or {}
+        pw = auth.password_state(u)
         rows.append({"username": u.get("name", key), "role": role, "created": u.get("created", ""),
-                     "me": bool(sess.get("user")) and key == sess["user"].lower()})
-    return {"enabled": auth_enabled(), "users": rows, "min_password": auth.MIN_PASSWORD_LEN,
+                     "me": bool(sess.get("user")) and key == sess["user"].lower(),
+                     "pw_required": pw["required"], "pw_expires": pw["expires"], "pw_days_left": pw["days_left"]})
+    return {"enabled": auth_enabled(), "users": rows, "min_password": auth.MIN_PASSWORD_LEN, "max_days": auth.PASSWORD_MAX_DAYS,
+            "initial_days": auth.INITIAL_PASSWORD_DAYS,
             "admins": sum(1 for r in rows if r["role"] == "admin")}
 
 
@@ -159,33 +165,43 @@ def users_save(data, sess, ip):
     name = str(data.get("username", "")).strip()
     role = str(data.get("role", "")).strip()
     password = str(data.get("password", ""))
+    default_pw = bool(data.get("default_password"))      # 預設密碼 = 帳號,首次登入必須變更
+    if default_pw:
+        password = name
     existing = users.get(name)
+    is_self = name.lower() == (sess.get("user") or "").lower()
     try:
         if not auth.NAME_RE.match(name):
             return 400, {"error": "帳號只能用英數字與 . _ @ -,最長 64 字元"}
+        if default_pw and is_self:
+            return 400, {"error": "不能把自己的密碼設成預設密碼"}
         if existing:
             role = role or existing.get("role", "user")
             if password:
-                problem = auth.check_password_strength(password)
-                if problem:
-                    return 400, {"error": problem}
-                users.set_user(name, password, role)
+                if not default_pw:
+                    problem = auth.check_password_strength(password)
+                    if problem:
+                        return 400, {"error": problem}
+                # 管理員替別人設定或重設的密碼,管理員自己知道,所以對方首次登入必須變更
+                users.set_user(name, password, role, must_change=not is_self)
             else:
                 users.set_role(name, role)
-            audit("user_updated", sess["user"], ip, target=name, role=role, password_changed=bool(password))
-            return 200, {"ok": True, "updated": True, "relogin": bool(password) and name.lower() == sess["user"].lower()}
+            audit("user_updated", sess["user"], ip, target=name, role=role, password_changed=bool(password),
+                  default_password=default_pw, must_change=bool(password) and not is_self)
+            return 200, {"ok": True, "updated": True, "relogin": bool(password) and is_self}
         if role not in auth.ROLES:
             return 400, {"error": "請選擇角色"}
         if not password:
-            return 400, {"error": "新增使用者必須設定密碼"}
-        problem = auth.check_password_strength(password)
-        if problem:
-            return 400, {"error": problem}
+            return 400, {"error": "新增使用者必須設定密碼,或勾選使用預設密碼"}
+        if not default_pw:
+            problem = auth.check_password_strength(password)
+            if problem:
+                return 400, {"error": problem}
         if len(users.list()) >= MAX_USERS:
             return 400, {"error": f"帳號數量已達上限 {MAX_USERS}"}
-        users.set_user(name, password, role)
-        audit("user_created", sess["user"], ip, target=name, role=role)
-        return 200, {"ok": True, "created": True}
+        users.set_user(name, password, role, must_change=True)
+        audit("user_created", sess["user"], ip, target=name, role=role, default_password=default_pw, must_change=True)
+        return 200, {"ok": True, "created": True, "must_change": True}
     except ValueError as e:
         return 400, {"error": str(e)}
 
@@ -368,6 +384,11 @@ class Handler(BaseHTTPRequestHandler):
         if s.get("ph") != u["hash"]:           # 密碼被改過 → 舊連線階段失效
             sessions.destroy(tok)
             return None
+        pw = auth.password_state(u)
+        if pw["required"] == "initial_expired":
+            sessions.destroy(tok)
+            return None
+        s["pw"], s["pwreq"] = pw, pw["required"]      # 非空 = 必須先變更密碼才能使用其他功能
         s["role"] = u.get("role", "user")
         s["token"] = tok
         return s
@@ -423,12 +444,25 @@ class Handler(BaseHTTPRequestHandler):
         sess = self._session()
         if path == "/login":
             if sess:                        # 已登入,或未啟用登入
-                return self._redirect("/")
+                return self._redirect("/change-password" if sess.get("pwreq") else "/")
             return self._page("login.html")
         if sess is None:
-            if path in ("/", "/index.html"):
+            if path in ("/", "/index.html", "/change-password"):
                 return self._redirect("/login")
             return self._send(401, {"error": "請先登入", "login": True})
+        if path == "/change-password":
+            if sess.get("anon"):
+                return self._redirect("/")
+            return self._page("change_password.html")
+        if path == "/api/password/info":
+            pw = sess.get("pw") or {}
+            return self._send(200, {"user": sess["user"], "required": sess.get("pwreq", ""), "days_left": pw.get("days_left"),
+                                    "expires": pw.get("expires", ""), "max_days": auth.PASSWORD_MAX_DAYS,
+                                    "min_password": auth.MIN_PASSWORD_LEN})
+        if sess.get("pwreq"):               # 必須先變更密碼:其他頁面與 API 一律不開放
+            if path in ("/", "/index.html"):
+                return self._redirect("/change-password")
+            return self._send(403, {"error": "請先變更密碼", "password_change_required": True})
         if path in ("/", "/index.html"):
             return self._page("index.html")
         if path == "/api/status":
@@ -471,6 +505,10 @@ class Handler(BaseHTTPRequestHandler):
             sessions.destroy(sess.get("token"))
             audit("logout", sess["user"], self._ip())
             return self._send(200, {"ok": True}, headers={"Set-Cookie": self._cookie("", clear=True)})
+        if path == "/api/password/change":
+            return self._password_change(data, sess)
+        if sess.get("pwreq"):
+            return self._send(403, {"error": "請先變更密碼", "password_change_required": True})
         if path in ADMIN_PATHS and sess["role"] != "admin":
             return self._send(403, {"error": "需要管理員權限"})
         try:
@@ -562,9 +600,46 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"error": "帳號或密碼錯誤"})
         throttle.ok(k_user)
         name, role = u.get("name", username), u.get("role", "user")
+        pw = auth.password_state(u)
+        if pw["required"] == "initial_expired":
+            audit("login_fail", name, ip, reason="initial_password_expired", **ctx)
+            return self._send(403, {"error": f"初始密碼已超過 {auth.INITIAL_PASSWORD_DAYS} 天未使用,已失效。請洽管理員重設密碼。"})
         tok = sessions.create(name, role, ph=u["hash"])
-        audit("login_ok", name, ip, **ctx)
-        self._send(200, {"ok": True, "user": name, "role": role}, headers={"Set-Cookie": self._cookie(tok)})
+        audit("login_ok", name, ip, password_change=pw["required"] or None, **ctx)
+        self._send(200, {"ok": True, "user": name, "role": role, "password_change": pw["required"]},
+                   headers={"Set-Cookie": self._cookie(tok)})
+
+    def _password_change(self, data, sess):
+        """使用者自己變更密碼 (一般變更、首次登入、90 天到期都走這裡)。需輸入目前的密碼。"""
+        ip = self._ip()
+        if sess.get("anon") or not sess.get("user"):
+            return self._send(400, {"error": "尚未啟用登入,沒有密碼可變更"})
+        name = sess["user"]
+        u = users.get(name)
+        cur, new = str(data.get("current", "")), str(data.get("new", ""))
+        if len(cur) > 256 or len(new) > 256:
+            return self._send(400, {"error": "密碼過長"})
+        key = f"p|{ip}|{name.lower()}"
+        wait = throttle.remaining(key)
+        if wait:
+            audit("password_change_locked", name, ip, retry=wait)
+            return self._send(429, {"error": f"嘗試次數過多,請 {wait} 秒後再試", "retry": wait})
+        with login_slots:
+            ok = bool(u) and auth.verify_password(cur, u["hash"])
+        if not ok:
+            throttle.fail(key)
+            audit("password_change_fail", name, ip, reason="bad_current")
+            return self._send(400, {"error": "目前的密碼不正確"})
+        problem = auth.check_new_password(name, new, cur)
+        if problem:
+            return self._send(400, {"error": problem})
+        throttle.ok(key)
+        users.set_password(name, new, must_change=False)
+        sessions.destroy_user(name)                       # 其他地方的登入一律失效
+        u2 = users.get(name)
+        tok = sessions.create(u2.get("name", name), u2.get("role", "user"), ph=u2["hash"])
+        audit("password_changed", name, ip, reason=sess.get("pwreq") or "voluntary")
+        self._send(200, {"ok": True}, headers={"Set-Cookie": self._cookie(tok)})
 
     def _import(self, data, sess):
         """一次匯入多個檔案:{"files":[{"filename":..,"content":base64},...]};單檔舊格式也接受。"""
@@ -704,7 +779,9 @@ def manage_users(a):
         name = a.add_user.strip()
         existing = users.get(name)
         role = a.role or (existing or {}).get("role") or ("admin" if users.admin_count() == 0 else "user")
-        if a.password_stdin:
+        if a.default_password:
+            pw = name
+        elif a.password_stdin:
             pw = sys.stdin.readline().rstrip("\r\n")
         else:
             if not sys.stdin.isatty():
@@ -716,15 +793,16 @@ def manage_users(a):
                     sys.exit("兩次輸入不一致,未變更。")
             except (EOFError, KeyboardInterrupt):
                 sys.exit("已取消,未變更。")
-        problem = auth.check_password_strength(pw)
+        problem = "" if a.default_password else auth.check_password_strength(pw)
         if problem:
             sys.exit(f"失敗:{problem}")
         try:
-            users.set_user(name, pw, role)
+            users.set_user(name, pw, role, must_change=a.default_password)
         except ValueError as e:
             sys.exit(f"失敗:{e}")
         alog.write("user_set", "(cli)", "", target=name, role=role, updated=bool(existing))
-        print(f"已{'更新' if existing else '建立'}帳號 {name} (角色:{role})")
+        print(f"已{'更新' if existing else '建立'}帳號 {name} (角色:{role})"
+              + (f"\n預設密碼與帳號相同,首次登入必須變更;{auth.INITIAL_PASSWORD_DAYS} 天內未登入變更即失效。" if a.default_password else ""))
         return True
     return False
 
@@ -770,6 +848,8 @@ def main():
     ap.add_argument("--add-user", metavar="帳號", help="建立帳號,或對已存在的帳號改密碼")
     ap.add_argument("--role", choices=auth.ROLES, help="角色:admin 可匯入/刪除/重建索引,user 只能檢索 (預設:第一個帳號為 admin)")
     ap.add_argument("--password-stdin", action="store_true", help="從標準輸入讀密碼 (給腳本用;一般請不加,改用互動輸入)")
+    ap.add_argument("--default-password", action="store_true",
+                    help="搭配 --add-user:密碼設成與帳號相同,使用者首次登入必須變更 (初始密碼 7 天內未使用即失效)")
     ap.add_argument("--del-user", metavar="帳號")
     ap.add_argument("--list-users", action="store_true")
     ap.add_argument("--show-log", action="store_true", help="查看稽核記錄 (登入成功 / 失敗 / 鎖定、匯入、刪除…)")

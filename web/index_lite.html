@@ -238,6 +238,7 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
       <button class="btn ghost hbtn" id="userChip" data-menu="userMenu" aria-haspopup="true" aria-expanded="false" hidden></button>
       <div class="menu right" id="userMenu" role="menu" style="min-width:200px">
         <div class="mh" id="userRole"></div>
+        <button class="mi" id="bPw" role="menuitem" hidden>🔑 變更密碼</button>
         <button class="mi" id="bLogout" role="menuitem" hidden>⏻ 登出</button>
       </div>
     </div>
@@ -326,7 +327,7 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
   <h3>👥 使用者管理</h3>
   <div class="sub">新增、刪除使用者，調整角色與重設密碼。管理員可檢索、匯入、刪除與管理使用者；一般使用者只能檢索與查核。角色調整立即生效；密碼被重設或帳號被刪除時，該使用者目前的登入會立刻失效。</div>
   <div class="dtools"><button class="btn mini" id="uAdd">➕ 新增使用者</button><span class="sub" id="uInfo"></span></div>
-  <div style="max-height:52vh;overflow:auto"><table class="ut"><thead><tr><th>帳號</th><th>角色</th><th>建立時間</th><th></th></tr></thead><tbody id="uBody"></tbody></table></div>
+  <div style="max-height:52vh;overflow:auto"><table class="ut"><thead><tr><th>帳號</th><th>角色</th><th>建立時間</th><th>密碼狀態</th><th></th></tr></thead><tbody id="uBody"></tbody></table></div>
   <div class="errline" id="uErr"></div>
   <div class="btns"><button class="btn" id="uClose">關閉</button></div>
 </dialog>
@@ -334,6 +335,7 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
   <h3 id="ueTitle">新增使用者</h3>
   <label class="fl" for="ueName">帳號（英數字與 . _ @ -）</label>
   <input type="text" id="ueName" autocomplete="off" maxlength="64">
+  <label style="display:flex;gap:8px;margin-top:12px;font-size:13px;align-items:flex-start"><input type="checkbox" id="ueDef"><span>使用預設密碼（與帳號相同）。使用者<b>首次登入必須變更</b>，<span id="ueDays">7</span> 天內沒有登入變更則失效。</span></label>
   <label class="fl" for="uePw">密碼（至少 <span id="ueMin">10</span> 字元，需混合大小寫或數字）</label>
   <input type="password" id="uePw" autocomplete="new-password">
   <label class="fl" for="uePw2">再輸入一次密碼</label>
@@ -372,6 +374,7 @@ async function api(path, body){
   const r = await fetch(path, body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   let j={}; try{ j=await r.json(); }catch(e){}
   if(r.status===401){ location.href='/login'; throw new Error('請先登入'); }
+  if(j.password_change_required){ location.href='/change-password'; throw new Error('請先變更密碼'); }
   if(!r.ok) throw new Error(j.error || ('HTTP '+r.status));
   return j;
 }
@@ -444,7 +447,11 @@ async function refreshStatus(){
   syncScope();
   // 登入資訊:啟用登入時顯示帳號與登出;非管理員隱藏匯入 / 刪除 / 重建索引
   const au = s.auth || {enabled:false, role:'admin'};
-  $('#userChip').hidden = $('#bLogout').hidden = !au.enabled;
+  $('#userChip').hidden = $('#bLogout').hidden = $('#bPw').hidden = !au.enabled;
+  const pwi = au.password || {};
+  if(au.enabled && pwi.days_left!=null && pwi.days_left<=pwi.warn_days && !st.pwWarned){
+    st.pwWarned = true; toast(`⚠ 密碼將於 ${pwi.expires} 到期（剩 ${Math.max(pwi.days_left,0)} 天），請到右上角帳號選單變更`);
+  }
   if(au.enabled){
     $('#userChip').replaceChildren(el('span','ic','👤'), el('span','tx',au.user), el('span','car','▾'));
     $('#userRole').textContent = `${au.user} · ${au.role==='admin'?'管理員':'一般使用者'}`;
@@ -848,6 +855,9 @@ async function loadUsers(){
     };
     td1.appendChild(sel); tr.appendChild(td1);
     tr.appendChild(el('td','sub',(u.created||'').replace('T',' ')));
+    const pwt = u.pw_required==='initial' ? '⏳ 待首次變更' : u.pw_required==='initial_expired' ? '⛔ 初始密碼已失效（請重設）'
+              : u.pw_required==='expired' ? '⛔ 已逾期' : u.pw_expires ? '到期 '+u.pw_expires : '—';
+    tr.appendChild(el('td','sub',pwt));
     const td3=el('td'); const acts=el('div','acts');
     const bp=el('button','btn mini','重設密碼'); bp.onclick=()=>openUserEdit('pw',u);
     const bd=el('button','btn dangerm','刪除'); bd.disabled=u.me; bd.title=u.me?'不能刪除自己目前登入的帳號':'';
@@ -862,26 +872,31 @@ async function loadUsers(){
 }
 function openUserEdit(mode,u){
   st.ue={mode,u}; $('#ueErr').textContent=''; $('#uePw').value=$('#uePw2').value='';
+  const me=!!(u&&u.me); $('#ueDef').closest('label').hidden=me; $('#ueDef').checked = mode==='create'; syncDef(); $('#ueDays').textContent=(uData&&uData.initial_days)||7;
   $('#ueMin').textContent=(uData&&uData.min_password)||10;
   if(mode==='create'){ $('#ueTitle').textContent='新增使用者'; $('#ueName').value=''; $('#ueName').readOnly=false; $('#ueRoleBox').hidden=false; $('#ueRole').value='user'; }
   else { $('#ueTitle').textContent='重設密碼：'+u.username; $('#ueName').value=u.username; $('#ueName').readOnly=true; $('#ueRoleBox').hidden=true; }
   $('#dlgUserEdit').showModal(); (mode==='create'?$('#ueName'):$('#uePw')).focus();
 }
 $('#bUsers').onclick=async()=>{ await loadUsers(); $('#dlgUsers').showModal(); };
+function syncDef(){ const d=$('#ueDef').checked; $('#uePw').disabled=$('#uePw2').disabled=d; if(d) $('#uePw').value=$('#uePw2').value=''; }
+$('#ueDef').onchange=syncDef;
+$('#bPw').onclick=()=>{ location.href='/change-password'; };
 $('#uClose').onclick=()=>$('#dlgUsers').close();
 $('#uAdd').onclick=()=>openUserEdit('create');
 $('#ueCancel').onclick=()=>$('#dlgUserEdit').close();
 $('#ueOk').onclick=async()=>{
   const name=$('#ueName').value.trim(), pw=$('#uePw').value;
   if(!name){ $('#ueErr').textContent='請輸入帳號'; return; }
-  if(!pw){ $('#ueErr').textContent='請輸入密碼'; return; }
-  if(pw!==$('#uePw2').value){ $('#ueErr').textContent='兩次輸入的密碼不一致'; return; }
-  const body={username:name, password:pw}; if(st.ue.mode==='create') body.role=$('#ueRole').value;
+  const def=$('#ueDef').checked;
+  if(!def && !pw){ $('#ueErr').textContent='請輸入密碼，或勾選使用預設密碼'; return; }
+  if(!def && pw!==$('#uePw2').value){ $('#ueErr').textContent='兩次輸入的密碼不一致'; return; }
+  const body=def?{username:name, default_password:true}:{username:name, password:pw}; if(st.ue.mode==='create') body.role=$('#ueRole').value;
   try{
     const r=await api('/api/users/save', body);
     $('#dlgUserEdit').close();
     if(r.relogin){ alert('你的密碼已更新，請重新登入。'); location.href='/login'; return; }
-    toast(st.ue.mode==='create'?'✅ 已新增 '+name:'✅ 已重設 '+name+' 的密碼');
+    toast(st.ue.mode==='create'?'✅ 已新增 '+name+(def?'（預設密碼＝帳號，首次登入須變更）':'（首次登入須變更密碼）'):'✅ 已重設 '+name+' 的密碼（對方下次登入須變更）');
   }catch(e){ $('#ueErr').textContent='⚠ '+e.message; return; }
   loadUsers();
 };
