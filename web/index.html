@@ -2,7 +2,8 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <title>ISMS 程序書條文檢索與合規查核</title>
 <style>
 :root{
@@ -15,12 +16,31 @@
     --chip:#172554; --soft:#0f1729; --sel:#1e40af; }
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:var(--fs)/1.65 -apple-system,"PingFang TC","Microsoft JhengHei UI","Noto Sans CJK TC",sans-serif;display:flex;flex-direction:column;height:100vh}
-header{background:var(--head);color:#fff;padding:12px 24px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-header h1{font-size:17px;margin:0;font-weight:700;flex:1;min-width:350px}
-header .grp{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
-#embedSel{max-width:290px}
-header label{color:#cbd5e1;font-size:12px;font-weight:600}
+body{margin:0;background:var(--bg);color:var(--ink);font:var(--fs)/1.65 -apple-system,"PingFang TC","Microsoft JhengHei UI","Noto Sans CJK TC",sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+header{background:var(--head);color:#fff;padding:10px 24px;display:flex;align-items:center;gap:10px;position:relative;z-index:30}
+.brand{display:flex;align-items:center;gap:10px;flex:1;min-width:0}
+.brand .logo{font-size:21px}
+.brand h1{font-size:17px;margin:0;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.h1-long{font-weight:500;color:#94a3b8;margin-left:8px;font-size:14px}
+.hright{display:flex;align-items:center;gap:8px}
+.hbtn{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.hbtn .car,.ctlbtn .car{font-size:10px;opacity:.7}
+.mwrap{position:relative;display:inline-block}
+.menu{display:none;position:absolute;top:calc(100% + 8px);min-width:270px;z-index:40;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 40px rgba(2,6,23,.3);padding:6px;max-height:75vh;overflow:auto}
+.menu.open{display:block}
+.menu.right{right:0}
+.menu.kb{left:0;width:360px;max-width:92vw}
+.menu .mh{padding:10px 12px 4px;font-size:11px;font-weight:800;letter-spacing:.06em;color:var(--sub)}
+.menu .mh:first-child{padding-top:6px}
+.menu hr{margin:6px 0;border:0;border-top:1px solid var(--line)}
+.mi{display:flex;width:100%;align-items:center;gap:10px;text-align:left;border:0;background:transparent;color:var(--ink);padding:9px 12px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer}
+.mi:hover{background:var(--soft)}
+.mi:disabled{opacity:.45;cursor:not-allowed}
+.mrow{padding:4px 12px 8px}
+.mrow select{width:100%}
+.mrow .sub{margin-top:5px}
+#scrim{display:none;position:fixed;inset:0;background:rgba(2,6,23,.5);z-index:35}
+.chip .dt{font-size:11px}
 select,button,textarea{font:inherit;color:inherit}
 select{padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
 .btn{border:0;border-radius:8px;padding:7px 14px;font-weight:600;cursor:pointer;background:#e2e8f0;color:#0f172a;font-size:13px}
@@ -33,19 +53,41 @@ select{padding:6px 10px;border-radius:6px;border:1px solid var(--line);backgroun
 .btn.mini{background:var(--chip);color:var(--blue);padding:3px 10px;font-size:12px}
 main{flex:1;display:flex;flex-direction:column;min-height:0;max-width:1100px;width:100%;margin:0 auto;padding:14px 24px 0}
 .modes{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.tab{border:1px solid var(--line);background:var(--card);padding:7px 16px;border-radius:999px;cursor:pointer;font-weight:600;font-size:14px}
+.tab{border:1px solid var(--line);background:var(--card);padding:7px 16px;border-radius:999px;cursor:pointer;font-weight:600;font-size:14px;color:var(--ink)}
 .tab.on{background:var(--blue);color:#fff;border-color:var(--blue)}
-.row{display:flex;gap:8px;align-items:center;margin-top:10px}
-.row select{flex:1;min-width:0}
+.ctl{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.ctl select{min-width:0}
+.ctl #examples{flex:1;min-width:180px}
+.ctl #hist{flex:0 0 170px}
+.ctlbtn{display:inline-flex;align-items:center;justify-content:space-between;gap:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:7px 12px;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;white-space:nowrap;max-width:100%}
+.ctlbtn:hover{border-color:var(--blue)}
+.ctlbtn.on{background:var(--blue);color:#fff;border-color:var(--blue)}
+.ctlbtn #kbTxt{overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.ctlsel{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);font-weight:600;min-width:0}
+.kbhead{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:8px 12px 2px}
+.mtools{display:flex;gap:8px;padding:6px 12px;align-items:center}
+.mtools input{flex:1;min-width:0;padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit}
+.kblist{max-height:46vh;overflow:auto;padding:2px 0}
+.kbrow{display:flex;align-items:center;gap:8px;padding:6px 12px;border-radius:8px}
+.kbrow:hover{background:var(--soft)}
+.kbrow label{flex:1;display:flex;gap:8px;align-items:center;cursor:pointer;min-width:0;word-break:break-all;font-size:14px}
+.kbrow input{width:18px;height:18px;flex:none}
+.kbrow .cnt{color:var(--sub);font-size:12px;white-space:nowrap}
+.kbrow .only{border:0;background:transparent;color:var(--blue);font-size:12px;font-weight:700;cursor:pointer;padding:4px 8px;border-radius:6px;white-space:nowrap}
+.kbrow .only:hover{background:var(--chip)}
+.kbrow.hd label{font-weight:700}
+.mfoot{padding:8px 12px 6px}
 .sub{color:var(--sub);font-size:12px}
 .inwrap{display:flex;gap:10px;margin-top:10px;align-items:flex-start}
 textarea{flex:1;min-height:76px;resize:vertical;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);outline:none}
 textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(37,99,235,.15)}
 .side{display:flex;flex-direction:column;gap:6px}
+.only-m{display:none}
 .tools{display:flex;gap:6px;margin-top:6px;align-items:center;flex-wrap:wrap}
 .tools .grow{flex:1}
 hr{border:0;border-top:1px solid var(--line);margin:12px 0 0;width:100%}
-.restool{display:flex;gap:6px;align-items:center;padding:8px 0 6px;flex-wrap:wrap}
+.restool{display:flex;gap:6px 10px;align-items:center;padding:8px 0 6px;flex-wrap:wrap}
+.rbtns{display:flex;gap:6px;flex-wrap:wrap}
 .restool .sum{font-weight:700;color:var(--sub);font-size:13px;flex:1}
 #bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;display:none}
 #bar i{display:block;height:100%;width:30%;background:var(--blue);animation:slide 1.1s infinite ease-in-out}
@@ -83,7 +125,8 @@ hr{border:0;border-top:1px solid var(--line);margin:12px 0 0;width:100%}
 .wn.info{background:var(--chip);color:var(--blue)}
 ::selection{background:var(--sel)}
 .empty{color:var(--sub);padding:16px 4px;white-space:pre-wrap}
-footer{background:var(--head);color:#94a3b8;font-size:12px;padding:6px 24px;display:flex;justify-content:space-between}
+footer{background:var(--head);color:#94a3b8;font-size:12px;padding:6px 24px;display:flex;justify-content:space-between;gap:12px}
+footer #docs{text-align:right}
 .chip{font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:#1e293b;color:#cbd5e1}
 .chip.ok{color:#86efac} .chip.bad{color:#fca5a5}
 #banner{background:#fef3c7;color:#92400e;padding:8px 24px;font-size:13px;font-weight:600;border-bottom:1px solid #fcd34d}
@@ -95,7 +138,7 @@ footer{background:var(--head);color:#94a3b8;font-size:12px;padding:6px 24px;disp
 .rlist div:last-child{border-bottom:0}
 #toast{position:fixed;right:24px;top:70px;background:var(--ok);color:#fff;padding:8px 16px;border-radius:8px;font-weight:700;font-size:13px;opacity:0;transition:.2s;pointer-events:none}
 #toast.show{opacity:1}
-dialog{border:0;border-radius:12px;padding:20px 24px;background:var(--card);color:var(--ink);min-width:380px;box-shadow:0 10px 40px rgba(0,0,0,.35)}
+dialog{border:0;border-radius:12px;padding:20px 24px;background:var(--card);color:var(--ink);min-width:min(380px,94vw);max-height:92vh;overflow:auto;box-shadow:0 10px 40px rgba(0,0,0,.35)}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h3{margin:0 0 12px}
 dialog .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
@@ -116,41 +159,120 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
 .ut .acts{display:flex;gap:6px;justify-content:flex-end}
 .btn.dangerm{background:#fee2e2;color:#991b1b;padding:3px 10px;font-size:12px}
 .errline{color:var(--bad);font-size:13px;font-weight:600;margin-top:8px;min-height:1em}
+[hidden]{display:none !important}
+@media (max-width:720px){
+  :root{--fs:15px}
+  select,textarea,input[type=text],input[type=search],input[type=password]{font-size:16px}   /* 16px 以上 iOS 不會在對焦時自動放大 */
+  header{padding:8px 12px;gap:6px;padding-top:calc(8px + env(safe-area-inset-top))}
+  .brand{gap:8px} .brand .logo{font-size:19px} .brand h1{font-size:15px} .h1-long{display:none}
+  .hright{gap:6px}
+  .chip{padding:5px 8px} .chip .tx{display:none} .chip .dt{font-size:13px}
+  .hbtn{padding:8px 11px;min-height:38px} .hbtn .tx,.hbtn .car{display:none} .hbtn .ic{font-size:16px}
+  #banner{padding:8px 12px}
+  main{padding:10px 12px 0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+  .modes{flex-wrap:nowrap;gap:6px}
+  .tab{flex:1;text-align:center;padding:9px 4px;font-size:14px;white-space:nowrap} .tab .long{display:none}
+  .ctl{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .ctl>*{min-width:0} .ctl select{width:100%;padding:9px 8px}
+  .ctl .kbwrap{display:block} .ctlbtn{width:100%;padding:9px 10px;min-height:42px} .ctlbtn #kbTxt{max-width:none;flex:1;text-align:left}
+  .ctlsel{display:block} .ctlsel .lb{display:none}
+  .ctl #examples,.ctl #hist{flex:none}
+  .inwrap{flex-direction:column;gap:8px;align-items:stretch}
+  textarea{min-height:68px;width:100%}
+  .side{flex-direction:row} .side .btn{min-height:44px} .btn.primary{flex:1;padding:10px 12px}
+  .tools{display:none}
+  .only-m{display:inline-flex !important;align-items:center;justify-content:center}
+  #fMinus,#fPlus{display:none}
+  .btn.mini{padding:7px 12px;font-size:12.5px}
+  hr{display:none}
+  .restool{position:sticky;top:0;z-index:6;background:var(--bg);padding:8px 0 6px;margin-top:6px;border-bottom:1px solid var(--line);flex-direction:column;align-items:stretch;gap:6px}
+  .restool .sum{flex:none;font-size:12.5px}
+  .rbtns{flex-wrap:nowrap;overflow-x:auto;gap:6px;padding-bottom:2px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .rbtns::-webkit-scrollbar{display:none} .rbtns .btn{flex:none;white-space:nowrap}
+  #results{overflow:visible;flex:none;padding:8px 0 24px}
+  .verdict{font-size:19px}
+  .clause{padding:8px 12px 10px}
+  .chead{padding:8px 12px} .chead .acts{width:100%;margin-left:0;justify-content:flex-start}
+  .path{padding:6px 12px 0}
+  #toast{right:12px;left:12px;top:58px;text-align:center}
+  footer{padding:6px 12px calc(6px + env(safe-area-inset-bottom));flex-wrap:wrap;gap:2px 12px}
+  footer .hide-m{display:none}
+  dialog{padding:16px;border-radius:14px;width:94vw !important;max-width:94vw}
+  .st td:first-child{width:auto;white-space:normal}
+  .st td{display:block;border-bottom:0;padding:2px 8px} .st tr{display:block;border-bottom:1px solid var(--line);padding:6px 0}
+  .ut th:nth-child(3),.ut td:nth-child(3){display:none}
+  /* 選單改成從底部滑出的面板 */
+  .menu,.menu.right,.menu.kb{position:fixed;left:0;right:0;top:auto;bottom:0;width:auto;max-width:none;min-width:0;border-radius:16px 16px 0 0;max-height:82vh;max-height:82dvh;padding:8px 8px calc(12px + env(safe-area-inset-bottom));box-shadow:0 -10px 40px rgba(0,0,0,.35)}
+  .mi{padding:13px 14px;font-size:15px}
+  .kbrow{padding:9px 12px} .kbrow .only{padding:8px 10px}
+  .kblist{max-height:50vh}
+  #scrim.on{display:block}
+}
+@media (max-width:380px){ .brand h1{font-size:14px} .tab{font-size:13px} }
 </style>
 </head>
 <body>
 <header>
-  <h1>🛡️ ISMS 程序書條文檢索與合規查核</h1>
-  <span id="olChip" class="chip">偵測中…</span><span class="grp"><label>模型</label><select id="model"></select></span>
-  <span class="grp"><label title="把程序書轉成向量、用來找出相關條文的模型。換模型後索引要用新模型重建">檢索</label><select id="embedSel" title="嵌入模型"></select></span>
-  <span id="userChip" class="chip" hidden></span><button class="btn ghost" id="bLogout" hidden>登出</button>
-  <button class="btn ghost" id="bImport" title="可一次選取多個 .md / .txt / .docx / .pdf / .xlsx / .xls 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
-  <button class="btn ghost" id="bImportDir" title="匯入資料夾內所有 .md / .txt / .docx / .pdf / .xlsx / .xls">📁 匯入資料夾</button>
-  <button class="btn ghost" id="bDelete">🗑 刪除</button>
-  <button class="btn ghost" id="bReindex">⚙ 重建索引</button>
-  <button class="btn ghost" id="bUsers" hidden title="新增、刪除、調整使用者">👥 使用者管理</button>
-  <button class="btn ghost" id="bSettings" title="查看目前的連線、登入與網路設定">🌐 連線設定</button>
+  <div class="brand"><span class="logo">🛡</span><h1>ISMS 條文檢索<span class="h1-long">與合規查核</span></h1></div>
+  <div class="hright">
+    <span id="olChip" class="chip">偵測中…</span>
+    <div class="mwrap">
+      <button class="btn ghost hbtn" id="bAdmin" data-menu="adminMenu" aria-haspopup="true" aria-expanded="false" hidden title="匯入、刪除、重建索引、檢索模型與系統設定"><span class="ic">⚙</span><span class="tx">管理</span><span class="car">▾</span></button>
+      <div class="menu right" id="adminMenu" role="menu">
+        <div class="mh">知識庫</div>
+        <button class="mi" id="bImport" role="menuitem" title="可一次選取多個 .md / .txt / .docx / .pdf / .xlsx / .xls 檔，也可直接把檔案拖進視窗">📥 匯入檔案</button>
+        <button class="mi" id="bImportDir" role="menuitem" title="匯入資料夾內所有 .md / .txt / .docx / .pdf / .xlsx / .xls">📁 匯入資料夾</button>
+        <button class="mi" id="bDelete" role="menuitem">🗑 刪除文件…</button>
+        <button class="mi" id="bReindex" role="menuitem">⚙ 重建索引</button>
+        <hr>
+        <div class="mh">檢索模型（嵌入）</div>
+        <div class="mrow"><select id="embedSel" title="嵌入模型" aria-label="嵌入模型"></select>
+          <div class="sub">把程序書轉成向量、找出相關條文的模型。換模型後索引要用新模型重建，舊模型的索引會保留。</div></div>
+        <hr>
+        <div class="mh">系統</div>
+        <button class="mi" id="bUsers" role="menuitem" hidden title="新增、刪除、調整使用者">👥 使用者管理</button>
+        <button class="mi" id="bSettings" role="menuitem" title="查看目前的連線、登入與網路設定">🌐 連線設定</button>
+      </div>
+    </div>
+    <div class="mwrap">
+      <button class="btn ghost hbtn" id="userChip" data-menu="userMenu" aria-haspopup="true" aria-expanded="false" hidden></button>
+      <div class="menu right" id="userMenu" role="menu" style="min-width:200px">
+        <div class="mh" id="userRole"></div>
+        <button class="mi" id="bLogout" role="menuitem" hidden>⏻ 登出</button>
+      </div>
+    </div>
+  </div>
   <input type="file" id="file" accept=".md,.txt,.docx,.pdf,.xlsx,.xlsm,.xls" multiple hidden>
   <input type="file" id="dir" webkitdirectory multiple hidden>
 </header>
+<div id="scrim"></div>
 
 <div id="banner" hidden></div>
 <main>
-  <div class="modes">
-    <button class="tab on" data-mode="search">📖 反向檢索：找出對應條文</button>
-    <button class="tab" data-mode="verify">🔍 正向查核：判定情境是否合規</button>
+  <div class="modes" role="tablist">
+    <button class="tab on" data-mode="search" role="tab">📖 反向檢索<span class="long">：找出對應條文</span></button>
+    <button class="tab" data-mode="verify" role="tab">🔍 正向查核<span class="long">：判定情境是否合規</span></button>
   </div>
-  <div class="row">
-    <span class="sub">💡 範例</span>
-    <select id="examples"><option>載入中…</option></select>
-    <select id="hist" style="flex:0 0 190px"><option value="">🕘 歷史提問</option></select>
-    <button class="btn mini" id="bScope" hidden title="選擇要用哪些目錄的文件來檢索">📚 檢索範圍：全部</button>
+  <div class="ctl">
+    <div class="mwrap kbwrap">
+      <button class="ctlbtn" id="bKb" data-menu="kbMenu" aria-haspopup="true" aria-expanded="false" hidden><span>📚</span><span id="kbTxt">全部知識庫</span><span class="car">▾</span></button>
+      <div class="menu kb" id="kbMenu" role="dialog" aria-label="選擇知識庫">
+        <div class="kbhead"><b>要檢索哪些知識庫</b><span class="sub" id="kbCount"></span></div>
+        <div class="mtools"><button class="btn mini" id="kbAll">全選（全部知識庫）</button><input type="search" id="kbFilter" placeholder="篩選知識庫…" hidden></div>
+        <div class="kblist" id="kbList"></div>
+        <div class="mfoot sub">可複選；勾選上層會連同子目錄。按「僅此」只檢索那一個。預設為全部。</div>
+      </div>
+    </div>
+    <label class="ctlsel"><span class="lb">對話模型</span><select id="model" aria-label="對話模型"></select></label>
+    <select id="examples" aria-label="範例"><option>載入中…</option></select>
+    <select id="hist" aria-label="歷史提問"><option value="">🕘 歷史提問</option></select>
   </div>
   <div class="inwrap">
-    <textarea id="q" placeholder="輸入主題或問題，例如：政策多久要檢討一次　（Enter 送出 · Shift+Enter 換行）"></textarea>
+    <textarea id="q" placeholder="輸入主題或問題，例如：政策多久要檢討一次"></textarea>
     <div class="side">
       <button class="btn primary" id="bGo">🚀 開始分析</button>
       <button class="btn stop" id="bStop" disabled>🛑 停止</button>
+      <button class="btn only-m" id="bClearM" aria-label="清除提問" title="清除提問">🧹</button>
     </div>
   </div>
   <div class="tools">
@@ -159,14 +281,16 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
     <button class="btn mini" id="bClear">🧹 清除</button>
   </div>
   <hr>
-  <div class="restool">
+  <div class="restool" id="restool">
     <span class="sum" id="sum">結果</span>
-    <button class="btn mini" id="bCopyAll" disabled>📋 複製全部</button>
-    <button class="btn mini" id="bExport" disabled>💾 匯出</button>
-    <button class="btn mini" id="bToggle" disabled>⇕ 全部展開</button>
-    <button class="btn mini" id="bTop" disabled>⬆ 頂端</button>
-    <button class="btn mini" id="fMinus">A-</button>
-    <button class="btn mini" id="fPlus">A+</button>
+    <div class="rbtns">
+      <button class="btn mini" id="bCopyAll" disabled>📋 複製全部</button>
+      <button class="btn mini" id="bExport" disabled>💾 匯出</button>
+      <button class="btn mini" id="bToggle" disabled>⇕ 全部展開</button>
+      <button class="btn mini" id="bTop" disabled>⬆ 頂端</button>
+      <button class="btn mini" id="fMinus" aria-label="縮小字體">A-</button>
+      <button class="btn mini" id="fPlus" aria-label="放大字體">A+</button>
+    </div>
   </div>
   <div id="bar"><i></i></div>
   <div id="results"></div>
@@ -187,13 +311,6 @@ dialog label.fl{display:block;margin-top:10px;font-size:12px;font-weight:700;col
   </div>
   <div class="chklist" id="delList"></div>
   <div class="btns"><button class="btn" id="delCancel">取消</button><button class="btn stop" id="delOk" disabled>刪除所選</button></div>
-</dialog>
-<dialog id="dlgScope" style="width:min(520px,94vw)">
-  <h3>📚 檢索範圍</h3>
-  <div class="sub">勾選要拿來檢索的目錄，可複選，結果只會引用勾選目錄內的文件。勾選上層目錄會一併勾選其子目錄。全部取消或全部勾選，等於檢索全部。</div>
-  <div class="dtools"><button class="btn mini" id="scAll">全選</button><button class="btn mini" id="scNone">全不選（= 全部）</button><span class="sub" id="scCount"></span></div>
-  <div class="chklist" id="scList"></div>
-  <div class="btns"><button class="btn" id="scCancel">取消</button><button class="btn primary" style="padding:7px 18px;font-size:14px" id="scOk">套用</button></div>
 </dialog>
 <dialog id="dlgImp" style="width:min(520px,94vw)">
   <h3>📥 匯入程序書</h3>
@@ -284,7 +401,7 @@ function applyEmbed(s){
   if(e.maintenance){ const ban=$('#banner'); ban.hidden=false; ban.className=''; ban.textContent=`系統維護中：${e.maintenance}，暫時不能查詢。`; st.canRun=false; $('#bGo').disabled=true; }
 }
 function embedChange(){
-  const sel=$('#embedSel'), to=sel.value, e=st.embed||{models:[]}, cur=e.current;
+  closeMenus(); const sel=$('#embedSel'), to=sel.value, e=st.embed||{models:[]}, cur=e.current;
   if(!to||to===cur) return;
   const m=e.models.find(x=>x.name===to), cm=e.models.find(x=>x.current)||{chunks:0};
   const L=[`切換檢索用的嵌入模型：${cur} → ${to}`,''];
@@ -313,7 +430,8 @@ function applyOllama(s){
   if(!s.ollama_ok){ msg=`無法連線 Ollama（${s.ollama_url}）。請確認 Ollama 已啟動；若本服務在 Docker 內執行，請確認 Ollama 允許容器連線（見 README）。`; bad=true; }
   else if(!s.embed_ok){ msg=`缺少嵌入模型 ${s.embed_model}：請在電腦上執行  ollama pull ${s.embed_model}`; }
   else if(!s.models.length){ msg='沒有可用的對話模型：請在電腦上執行  ollama pull llama3.2'; }
-  chip.textContent = s.ollama_ok ? `🟢 Ollama 已連線 · ${s.models.length} 個模型` : '🔴 Ollama 未連線';
+  chip.replaceChildren(el('span','dt',s.ollama_ok?'🟢':'🔴'), el('span','tx',s.ollama_ok?` Ollama 已連線 · ${s.models.length} 個模型`:' Ollama 未連線'));
+  chip.title = s.ollama_ok ? `Ollama 已連線，${s.models.length} 個對話模型` : 'Ollama 未連線';
   chip.className = 'chip ' + (s.ollama_ok?'ok':'bad');
   ban.hidden=!msg; ban.textContent=msg; ban.className=bad?'bad':'';
   st.canRun = s.ollama_ok && s.embed_ok && s.models.length>0;
@@ -322,15 +440,20 @@ function applyOllama(s){
 async function refreshStatus(){
   const s = await api('/api/status');
   applyOllama(s);
-  $('#docs').textContent = `已載入程序書 ${s.docs.length} 份 · 條文區塊 ${s.chunks} 塊`;
   st.docs = s.docs; st.ready = s.ready; st.folders = s.folders || [];
   syncScope();
   // 登入資訊:啟用登入時顯示帳號與登出;非管理員隱藏匯入 / 刪除 / 重建索引
   const au = s.auth || {enabled:false, role:'admin'};
   $('#userChip').hidden = $('#bLogout').hidden = !au.enabled;
-  if(au.enabled) $('#userChip').textContent = `👤 ${au.user}${au.role==='admin'?'（管理員）':''}`;
+  if(au.enabled){
+    $('#userChip').replaceChildren(el('span','ic','👤'), el('span','tx',au.user), el('span','car','▾'));
+    $('#userRole').textContent = `${au.user} · ${au.role==='admin'?'管理員':'一般使用者'}`;
+  }
   st.isAdmin = au.role === 'admin';
+  $('#bAdmin').hidden = !st.isAdmin;
   applyEmbed(s);
+  $('#docs').replaceChildren(el('span','',`已載入程序書 ${s.docs.length} 份 · ${s.chunks} 塊`),
+    ...(s.embed&&s.embed.current ? [el('span','hide-m',` · 檢索模型 ${s.embed.current}`)] : []));
   ['bImport','bImportDir','bDelete','bReindex','bSettings'].forEach(i=>{ $('#'+i).hidden = !st.isAdmin; });
   $('#bUsers').hidden = !(st.isAdmin && au.enabled);      // 沒有啟用登入時沒有帳號可管理
   return s;
@@ -354,6 +477,28 @@ function saveHist(q){
   let h = JSON.parse(localStorage.getItem(HK)||'[]').filter(x=>x!==q); h.unshift(q); h=h.slice(0,30);
   localStorage.setItem(HK, JSON.stringify(h)); loadHist();
 }
+
+/* ---------- 選單 / 手機版 ---------- */
+const mq = window.matchMedia('(max-width:720px)');
+function toTop(){ $('#results').scrollTop=0; if(mq.matches) $('#restool').scrollIntoView({block:'start'}); }
+function closeMenus(){
+  document.querySelectorAll('.menu.open').forEach(m=>m.classList.remove('open'));
+  document.querySelectorAll('[data-menu]').forEach(b=>b.setAttribute('aria-expanded','false'));
+  $('#scrim').classList.remove('on');
+}
+document.querySelectorAll('[data-menu]').forEach(b=>b.addEventListener('click',e=>{
+  e.stopPropagation();
+  const m=$('#'+b.dataset.menu), was=m.classList.contains('open'); closeMenus();
+  if(!was){ m.classList.add('open'); b.setAttribute('aria-expanded','true'); $('#scrim').classList.add('on'); if(b.id==='bKb') renderKb(); }
+}));
+document.addEventListener('click',e=>{
+  // 用 composedPath:勾選時清單會重新繪製,被點的元素已脫離文件,closest() 會誤判成「點在選單外」
+  const path=e.composedPath ? e.composedPath() : [];
+  const inMenu=path.some(n=>n.classList && n.classList.contains('menu'));
+  if(!inMenu) closeMenus(); else if(path.some(n=>n.tagName==='BUTTON' && n.classList.contains('mi'))) closeMenus();
+});
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeMenus(); });
+mq.addEventListener('change',closeMenus);
 
 /* ---------- 結果顯示 ---------- */
 function clearResults(){ $('#results').innerHTML=''; ['bCopyAll','bExport','bToggle','bTop'].forEach(i=>$('#'+i).disabled=true); }
@@ -434,7 +579,7 @@ function renderResult(raw, mode, query, model, elapsed, cached){
     c.appendChild(el('div','clause',raw)); box.appendChild(c); $('#sum').textContent=meta;
   }
   $('#bCopyAll').disabled=$('#bExport').disabled=$('#bTop').disabled=false; $('#bToggle').disabled=!collapsible_;
-  st.collapsed=true; $('#bToggle').textContent='⇕ 全部展開'; box.scrollTop=0;
+  st.collapsed=true; $('#bToggle').textContent='⇕ 全部展開'; toTop();
 }
 function fmtAge(sec){ sec=Math.max(0,sec|0); if(sec<90) return '約 '+sec+' 秒前'; if(sec<5400) return Math.round(sec/60)+' 分鐘前'; return Math.round(sec/3600)+' 小時前'; }
 function plainText(){
@@ -453,7 +598,7 @@ async function run(noCache){
   if(st.busy) return; noCache=(noCache===true);
   const q=$('#q').value.trim(); if(!q){ toast('請先輸入提問'); $('#q').focus(); return; }
   const model=$('#model').value; const mode=st.mode;
-  saveHist(q); setBusy(true); clearResults(); $('#sum').textContent='分析中…';
+  saveHist(q); setBusy(true); clearResults(); $('#sum').textContent='分析中…'; if(mq.matches) $('#restool').scrollIntoView({block:'start',behavior:'smooth'});
   const live=el('div','empty','🔎 檢索條文中…'); $('#results').appendChild(live);
   const t0=Date.now(); st.ctrl=new AbortController(); st.qid=Math.random().toString(36).slice(2)+Date.now().toString(36);
   try{
@@ -640,38 +785,49 @@ $('#delOk').onclick=()=>{
   $('#dlgDel').close(); startJob('/api/delete',{filenames:names},`🗑 刪除 ${names.length} 份…`);
 };
 
-/* ---------- 檢索範圍 (目錄,可複選) ---------- */
+/* ---------- 知識庫選擇 (目錄,可複選;預設全部) ---------- */
 st.scope = (()=>{ try{ const v=JSON.parse(localStorage.getItem('isms_scope')||'null'); return Array.isArray(v)&&v.length?v:null; }catch(e){ return null; } })();
+const kbAllNames = () => (st.folders||[]).map(f=>f.name);
+const kbNames = name => kbAllNames().filter(n=>n===name || (name && n.startsWith(name+'/')));
+const kbSubtreeDocs = name => (st.folders||[]).filter(f=>f.name===name || (name && f.name.startsWith(name+'/'))).reduce((a,f)=>a+(f.docs||0),0);
 function syncScope(){
-  const names=(st.folders||[]).map(f=>f.name);
-  if(st.scope){ st.scope=st.scope.filter(n=>names.includes(n)); if(!st.scope.length||st.scope.length===names.length) st.scope=null; }
-  const withDocs=(st.folders||[]).filter(f=>f.docs>0);
-  const b=$('#bScope'); b.hidden = withDocs.length<2 && !st.scope;       // 只有一個目錄時不需要選
-  if(!st.scope) b.textContent='📚 檢索範圍：全部';
-  else if(st.scope.length===1) b.textContent='📚 檢索範圍：'+folderLabel(st.scope[0]);
-  else b.textContent=`📚 檢索範圍：${st.scope.length} 個目錄`;
-  b.style.background = st.scope ? 'var(--blue)' : ''; b.style.color = st.scope ? '#fff' : '';
+  const folders=st.folders||[], names=kbAllNames();
+  if(st.scope){ st.scope=st.scope.filter(n=>names.includes(n)); if(!st.scope.length||st.scope.length>=names.length) st.scope=null; }
+  const b=$('#bKb'); b.hidden = !folders.length;
+  const shown=folders.filter(f=>kbSubtreeDocs(f.name)>0).length;
+  $('#kbTxt').textContent = !st.scope ? `全部知識庫（${shown}）` : (st.scope.length===1 ? folderLabel(st.scope[0]) : `已選 ${st.scope.length} 個知識庫`);
+  b.classList.toggle('on', !!st.scope);
+  b.title = st.scope ? '目前只檢索：'+st.scope.map(folderLabel).join('、') : '目前檢索全部知識庫（點此可只選單一或多個）';
   localStorage.setItem('isms_scope', JSON.stringify(st.scope));
+  if($('#kbMenu').classList.contains('open')) renderKb();
 }
-const scSel = new Set();
-function renderScope(){
-  const box=$('#scList'); box.innerHTML='';
-  (st.folders||[]).forEach(f=>{
+function renderKb(){
+  const box=$('#kbList'), folders=(st.folders||[]).filter(f=>kbSubtreeDocs(f.name)>0), all=kbAllNames();
+  const cur=new Set(st.scope||all), flt=$('#kbFilter');
+  flt.hidden = folders.length<=8; const q=(flt.value||'').trim().toLowerCase();
+  box.innerHTML='';
+  folders.forEach(f=>{
+    if(q && !folderLabel(f.name).toLowerCase().includes(q)) return;
     const depth=f.name?f.name.split('/').length-1:0;
-    const row=el('div','fh'); row.style.paddingLeft=(10+depth*18)+'px'; row.style.position='static';
-    const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=scSel.has(f.name);
-    cb.onchange=()=>{ (st.folders||[]).forEach(g=>{ if(g.name===f.name || (f.name && g.name.startsWith(f.name+'/'))) cb.checked?scSel.add(g.name):scSel.delete(g.name); }); renderScope(); };
+    const row=el('div','kbrow'+(f.docs?'':' hd')); row.style.paddingLeft=(12+depth*18)+'px';
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=cur.has(f.name);
+    cb.onchange=()=>kbToggle(f.name, cb.checked);
     const lb=el('label','','📁 '+folderLabel(f.name)); lb.prepend(cb); row.appendChild(lb);
-    row.appendChild(el('span','cnt',f.docs+' 份')); box.appendChild(row);
+    row.appendChild(el('span','cnt', f.docs?`${f.docs} 份`:'—'));
+    const only=el('button','only','僅此'); only.title='只檢索這一個'+(f.name?'（含子目錄）':''); only.onclick=()=>kbOnly(f.name);
+    row.appendChild(only); box.appendChild(row);
   });
-  const n=scSel.size, tot=(st.folders||[]).length;
-  $('#scCount').textContent = (!n||n===tot) ? '目前：檢索全部目錄' : `目前：已選 ${n} 個目錄`;
+  if(!box.children.length) box.appendChild(el('div','sub','沒有符合的知識庫'));
+  $('#kbCount').textContent = st.scope ? `已選 ${st.scope.length} / ${all.length}` : '目前：全部';
 }
-$('#bScope').onclick=()=>{ scSel.clear(); (st.scope||[]).forEach(n=>scSel.add(n)); renderScope(); $('#dlgScope').showModal(); };
-$('#scAll').onclick=()=>{ (st.folders||[]).forEach(f=>scSel.add(f.name)); renderScope(); };
-$('#scNone').onclick=()=>{ scSel.clear(); renderScope(); };
-$('#scCancel').onclick=()=>$('#dlgScope').close();
-$('#scOk').onclick=()=>{ st.scope=[...scSel]; syncScope(); $('#dlgScope').close(); toast(st.scope?`✅ 只檢索 ${st.scope.length} 個目錄`:'✅ 檢索全部目錄'); };
+function kbSet(cur){
+  if(!cur.size){ toast('至少要選一個知識庫'); renderKb(); return; }
+  st.scope = cur.size>=kbAllNames().length ? null : [...cur]; syncScope();
+}
+function kbToggle(name,on){ const cur=new Set(st.scope||kbAllNames()); kbNames(name).forEach(n=>on?cur.add(n):cur.delete(n)); kbSet(cur); }
+function kbOnly(name){ kbSet(new Set(kbNames(name))); toast(`✅ 只檢索：${folderLabel(name)}`); }
+$('#kbAll').onclick=()=>{ st.scope=null; syncScope(); toast('✅ 檢索全部知識庫'); };
+$('#kbFilter').oninput=renderKb;
 
 /* ---------- 使用者管理 (管理員) ---------- */
 let uData=null;
@@ -760,7 +916,7 @@ $('#setCache').onclick=async()=>{ try{ const r=await api('/api/cache/clear',{});
 /* ---------- 事件 ---------- */
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on')); t.classList.add('on'); st.mode=t.dataset.mode;
-  $('#q').placeholder = st.mode==='search'?'輸入主題或問題，例如：政策多久要檢討一次　（Enter 送出 · Shift+Enter 換行）':'描述稽核情境，例如：資安政策已經三年沒有檢討　（Enter 送出 · Shift+Enter 換行）';
+  $('#q').placeholder = st.mode==='search'?'輸入主題或問題，例如：政策多久要檢討一次':'描述稽核情境，例如：資安政策已經三年沒有檢討';
   loadExamples();
 });
 $('#model').onchange=()=>{ localStorage.setItem('isms_model',$('#model').value); loadExamples(); };
@@ -770,14 +926,14 @@ $('#q').addEventListener('keydown',e=>{ if(e.key==='Enter' && !e.shiftKey && !e.
 document.addEventListener('keydown',e=>{ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); $('#q').focus(); } });
 $('#bGo').onclick=run; $('#bStop').onclick=stop; $('#bLogout').onclick=logout;
 $('#bCopyQ').onclick=()=>{ const q=$('#q').value.trim(); if(q) copy(q,'提問'); };
-$('#bClear').onclick=()=>{ $('#q').value=''; $('#q').focus(); };
+$('#bClear').onclick=$('#bClearM').onclick=()=>{ $('#q').value=''; $('#q').focus(); };
 $('#bCopyAll').onclick=()=>copy(plainText(),'全部結果');
 $('#bExport').onclick=()=>{
   const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob(['\ufeff'+plainText()],{type:'text/plain;charset=utf-8'}));
   const d=new Date(), p=n=>String(n).padStart(2,'0'); a.download=`檢索結果_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.txt`; a.click(); URL.revokeObjectURL(a.href); toast('✅ 已匯出');
 };
 $('#bToggle').onclick=()=>{ st.collapsed=!st.collapsed; document.querySelectorAll('.collwrap').forEach(w=>w.setCollapse&&w.setCollapse(st.collapsed)); $('#bToggle').textContent=st.collapsed?'⇕ 全部展開':'⇕ 全部收合'; };
-$('#bTop').onclick=()=>{ $('#results').scrollTop=0; };
+$('#bTop').onclick=toTop;
 function setFs(d){ st.fs=Math.max(12,Math.min(22,st.fs+d)); document.documentElement.style.setProperty('--fs',st.fs+'px'); localStorage.setItem('isms_fs',st.fs); }
 $('#fPlus').onclick=()=>setFs(1); $('#fMinus').onclick=()=>setFs(-1);
 
